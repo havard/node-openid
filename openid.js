@@ -220,7 +220,9 @@ openid.loadDiscoveredInformation = function (key, callback) {
 // not need to be kept for longer than expiry_time_in_seconds.
 openid.saveNonce = function (nonce, expiry_time_in_seconds, callback) {
   var now = Date.now();
-  if (now - _noncesPruned > 60000 || _nonces.size >= NONCE_STORE_SIZE) {
+  // Expired nonces are removed once a minute, or once a second when the
+  // store is full
+  if (now - _noncesPruned > (_nonces.size >= NONCE_STORE_SIZE ? 1000 : 60000)) {
     _noncesPruned = now;
     _nonces.forEach(function (expires, key) {
       if (expires <= now) {
@@ -318,6 +320,14 @@ var _normalizeIdentifier = function (identifier) {
   }
   identifier = identifier.trim();
   if (!identifier) {
+    return null;
+  }
+  // Text that is not well-formed Unicode (half of a surrogate pair) cannot
+  // be put in a URL
+  try {
+    encodeURIComponent(identifier);
+  }
+  catch (e) {
     return null;
   }
   if (identifier.indexOf('xri://') === 0) {
@@ -924,8 +934,9 @@ var _requestAuthentication = function (provider, assoc_handle, returnUrl, realm,
       if (fragmentStart !== -1) {
         returnUrl = returnUrl.substring(0, fragmentStart);
       }
-      returnUrl += (returnUrl.indexOf('?') === -1 ? '?' : '&') +
-        OPENID1_CLAIMED_ID_PARAM + '=' + encodeURIComponent(provider.claimedIdentifier) + '&' +
+      var claimed = new URLSearchParams(); // which, unlike encodeURIComponent, does not throw
+      claimed.set(OPENID1_CLAIMED_ID_PARAM, provider.claimedIdentifier);
+      returnUrl += (returnUrl.indexOf('?') === -1 ? '?' : '&') + claimed.toString() + '&' +
         OPENID1_NONCE_PARAM + '=' + new Date().toISOString().replace(/\.\d+Z$/, 'Z') + crypto.randomBytes(12).toString('hex');
     }
     params['openid.return_to'] = returnUrl;

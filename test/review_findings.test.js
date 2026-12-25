@@ -338,6 +338,14 @@ describe('Discovery', () => {
       expect(providers).toBeFalsy();
     });
 
+  test('identifier that is not well-formed Unicode is an error, also when authenticating', async () => {
+    const identifier = base + '/old\ud800';
+    expect((await discover(identifier)).error.message).toBe('Invalid identifier');
+    const { error, url } = await authenticate(identifier, true);
+    expect(error.message).toBe('Invalid identifier');
+    expect(url).toBeFalsy();
+  });
+
   test('identifier with a long run of spaces is handled quickly', async () => {
     const start = Date.now();
     await discover('httpx://a/' + ' '.repeat(2000) + 'x');
@@ -393,6 +401,20 @@ describe('Authentication', () => {
     posts = [];
     const lenient = await authenticate(base + '/insecure', false, false);
     expect(lenient.url).toBeTruthy();
+  });
+
+  test('gives an error, and does not throw, when a provider has a claimed identifier that cannot be put in a URL', async () => {
+    // As a custom discover() or an older store could give it
+    const original = openid.discover;
+    openid.discover = (identifier, strict, callback) => callback(null, [{ endpoint: base + '/op1', version: 'http://openid.net/signon/1.1', claimedIdentifier: 'http://x/\ud800' }]);
+    try {
+      const { error, url } = await authenticate('http://x/', true);
+      expect(error).toBeFalsy();
+      expect(new URL(new URL(url).searchParams.get('openid.return_to')).searchParams.get('openid1_claimed_id')).toBe('http://x/\ufffd');
+    }
+    finally {
+      openid.discover = original;
+    }
   });
 
   test('keeps the return URL as it is for an OpenID 1.x provider', async () => {
