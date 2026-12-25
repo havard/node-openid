@@ -35,9 +35,13 @@ var Buffer = require('buffer').Buffer,
   url = require('url'),
   xrds = require('./lib/xrds');
 
-var _associations = {};
-var _discoveries = {};
-var _nonces = {};
+// Without a prototype, so that keys such as "constructor" are not found
+var _associations = Object.create(null);
+var _discoveries = Object.create(null);
+var _nonces = Object.create(null);
+
+var OPENID_2_NS = 'http://specs.openid.net/auth/2.0';
+var OPENID_1_NS = ['http://openid.net/signon/1.1', 'http://openid.net/signon/1.0'];
 var _noncesPruned = 0;
 
 var AX_MAX_VALUES_COUNT = 1000;
@@ -875,10 +879,25 @@ var _verifyReturnUrl = function (assertionUrl, originalReturnUrl) {
   return true;
 }
 
+// Whether the response is an OpenID 2.0 response. Other values of openid.ns
+// than the ones known here are rejected in _verifyAssertionData.
+var _isOpenId2Response = function (params) {
+  return params['openid.ns'] === OPENID_2_NS;
+}
+
+var _isOpenId2Provider = function (provider) {
+  return !!provider && typeof provider.version === 'string' && provider.version.indexOf(OPENID_2_NS) === 0;
+}
+
 var _verifyAssertionData = function (params, callback, stateless, extensions, strict) {
   var assertionError = _getAssertionError(params);
   if (assertionError) {
     return callback({ message: assertionError }, { authenticated: false });
+  }
+
+  var ns = params['openid.ns'];
+  if (_isDef(ns) && ns !== OPENID_2_NS && OPENID_1_NS.indexOf(ns) === -1) {
+    return callback({ message: 'Unsupported OpenID version in response' }, { authenticated: false });
   }
 
   if (!_invalidateAssociationHandleIfRequested(params)) {
@@ -950,7 +969,7 @@ var _getNonceTimestamp = function (params) {
 // Checks that the nonce is well-formed and recent. Whether it is replayed is
 // checked by _saveNonce, after the signature has been verified.
 var _checkNonce = function (params) {
-  if (!_isDef(params['openid.ns'])) {
+  if (!_isOpenId2Response(params)) {
     return true; // OpenID 1.1 has no nonce
   }
 
@@ -959,7 +978,7 @@ var _checkNonce = function (params) {
 }
 
 var _saveNonce = function (params, callback) {
-  if (!_isDef(params['openid.ns'])) {
+  if (!_isOpenId2Response(params)) {
     return callback(null, true); // OpenID 1.1 has no nonce
   }
 
@@ -974,7 +993,7 @@ var _verifyDiscoveredInformation = function (params, stateless, extensions, stri
   var claimedIdentifier = params['openid.claimed_id'];
   var useLocalIdentifierAsKey = false;
   if (!_isDef(claimedIdentifier)) {
-    if (!_isDef(params['openid.ns'])) {
+    if (!_isOpenId2Response(params)) {
       // OpenID 1.0/1.1 response without a claimed identifier
       // We need to load discovered information using the
       // local identifier
@@ -1021,17 +1040,14 @@ var _verifyDiscoveredInformation = function (params, stateless, extensions, stri
 var _verifyAssertionAgainstProviders = function (providers, params, stateless, extensions, callback) {
   for (var i = 0; i < providers.length; ++i) {
     var provider = providers[i];
-    if (!!params['openid.ns'] && (!provider.version || provider.version.indexOf(params['openid.ns']) !== 0)) {
-      continue;
-    }
-    // An OpenID 2.0 provider must answer with an OpenID 2.0 assertion. The
-    // version decides which checks apply (such as the nonce), so it is taken
-    // from what was discovered, not from what the assertion leaves out.
-    if (!_isDef(params['openid.ns']) && !!provider.version && provider.version.indexOf('2.0') !== -1) {
+    // The provider that was discovered for the identifier decides which
+    // version of the protocol applies, and the response must be of that
+    // version: the checks that follow differ between the versions.
+    if (_isOpenId2Provider(provider) !== _isOpenId2Response(params)) {
       continue;
     }
 
-    if (!!provider.version && provider.version.indexOf('2.0') !== -1) {
+    if (_isOpenId2Provider(provider)) {
       var endpoint = params['openid.op_endpoint'];
       if (provider.endpoint != endpoint) {
         continue;
@@ -1053,12 +1069,14 @@ var _verifyAssertionAgainstProviders = function (providers, params, stateless, e
         return callback(error);
       }
       if (extensions && result.authenticated) {
+        // Extensions only get to see what the provider has signed
+        var signedParams = _getSignedParams(params);
         for (var ext in extensions) {
           if (!hasOwnProperty(extensions, ext)) {
             continue;
           }
           var instance = extensions[ext];
-          instance.fillResult(params, result);
+          instance.fillResult(signedParams, result);
         }
       }
 
@@ -1083,7 +1101,7 @@ var _checkSignature = function (params, provider, stateless, callback) {
     _checkSignatureUsingProvider(params, provider, callback);
   }
   else {
-    _checkSignatureUsingAssociation(params, callback);
+    _checkSignatureUsingAssociation(params, provider, callback);
   }
 }
 
@@ -1104,7 +1122,7 @@ var _requiredFieldsAreSigned = function (params) {
       return false;
     }
   }
-  var required = _isDef(params['openid.ns'])
+  var required = _isOpenId2Response(params)
     ? ['op_endpoint', 'return_to', 'response_nonce', 'assoc_handle']
     : ['return_to'];
   var whenPresent = ['claimed_id', 'identity'];
@@ -1121,7 +1139,19 @@ var _requiredFieldsAreSigned = function (params) {
   return true;
 }
 
-var _checkSignatureUsingAssociation = function (params, callback) {
+var _getSignedParams = function (params) {
+  var signedParams = {};
+  var signed = params['openid.signed'].split(',');
+  for (var i = 0; i < signed.length; i++) {
+    var key = 'openid.' + signed[i];
+    if (hasOwnProperty(params, key)) {
+      signedParams[key] = params[key];
+    }
+  }
+  return signedParams;
+}
+
+var _checkSignatureUsingAssociation = function (params, provider, callback) {
   if (!_isDef(params['openid.assoc_handle'])) {
     return callback({ message: 'No association handle in provider response. Find out whether the provider supports associations and/or use stateless mode.' });
   }
@@ -1132,10 +1162,15 @@ var _checkSignatureUsingAssociation = function (params, callback) {
     if (!association) {
       return callback({ message: 'Invalid association handle' }, { authenticated: false });
     }
-    if (association.provider.version.indexOf('2.0') !== -1 && !_isDef(params['openid.ns'])) {
-      return callback({ message: 'Association handle is for OpenID 2.0, but the response is not an OpenID 2.0 response' }, { authenticated: false });
+    // The association must have been made with the provider that was
+    // discovered for the identifier. Otherwise anyone who can get this relying
+    // party to associate with a provider of their own could sign for others.
+    if (!association.provider ||
+      association.provider.endpoint !== provider.endpoint ||
+      _isOpenId2Provider(association.provider) !== _isOpenId2Provider(provider)) {
+      return callback({ message: 'Association handle does not match the discovered provider' }, { authenticated: false });
     }
-    if (association.provider.version.indexOf('2.0') !== -1 && association.provider.endpoint !== params['openid.op_endpoint']) {
+    if (_isOpenId2Provider(provider) && association.provider.endpoint !== params['openid.op_endpoint']) {
       return callback({ message: 'Association handle does not match provided endpoint' }, { authenticated: false });
     }
 
@@ -1155,7 +1190,7 @@ var _checkSignatureUsingAssociation = function (params, callback) {
     var ourSignature = hmac.digest('base64');
 
     if (ourSignature == params['openid.sig']) {
-      callback(null, { authenticated: true, claimedIdentifier: association.provider.version.indexOf('2.0') !== -1 ? params['openid.claimed_id'] : association.provider.claimedIdentifier });
+      callback(null, { authenticated: true, claimedIdentifier: _isOpenId2Provider(provider) ? params['openid.claimed_id'] : association.provider.claimedIdentifier });
     }
     else {
       callback({ message: 'Invalid signature' }, { authenticated: false });
@@ -1174,14 +1209,15 @@ var _checkSignatureUsingProvider = function (params, provider, callback) {
     }
   }
 
-  _post(_isDef(params['openid.ns']) ? (params['openid.op_endpoint'] || provider.endpoint) : provider.endpoint, requestParams, function (data, headers, statusCode) {
+  // Always ask the discovered provider, never an endpoint named by the response
+  _post(provider.endpoint, requestParams, function (data, headers, statusCode) {
     if (statusCode != 200 || data == null) {
       return callback({ message: 'Invalid assertion response from provider' }, { authenticated: false });
     }
     else {
       data = _decodePostData(data);
       if (data['is_valid'] == 'true') {
-        return callback(null, { authenticated: true, claimedIdentifier: provider.version.indexOf('2.0') !== -1 ? params['openid.claimed_id'] : params['openid.identity'] });
+        return callback(null, { authenticated: true, claimedIdentifier: _isOpenId2Provider(provider) ? params['openid.claimed_id'] : params['openid.identity'] });
       }
       else {
         return callback({ message: 'Invalid signature' }, { authenticated: false });
@@ -1212,7 +1248,7 @@ var _getCanonicalClaimedIdentifier = function (claimedIdentifier) {
 
 var _getExtensionAlias = function (params, ns) {
   for (var k in params)
-    if (params[k] == ns)
+    if (k.indexOf('openid.ns.') === 0 && params[k] == ns)
       return k.replace("openid.ns.", "");
 }
 
