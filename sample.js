@@ -24,8 +24,6 @@
  */
 
 var openid = require('./openid');
-var url = require('url');
-var querystring = require('querystring');
 
 var extensions = [new openid.UserInterface(),
 new openid.SimpleRegistration(
@@ -62,11 +60,10 @@ var relyingParty = new openid.RelyingParty(
 
 var server = require('http').createServer(
   function (req, res) {
-    var parsedUrl = url.parse(req.url);
+    var parsedUrl = new URL(req.url, 'http://example.com');
     if (parsedUrl.pathname == '/authenticate') {
       // User supplied identifier
-      var query = querystring.parse(parsedUrl.query);
-      var identifier = query.openid_identifier;
+      var identifier = parsedUrl.searchParams.get('openid_identifier');
 
       // Resolve identifier, associate, and build authentication URL
       relyingParty.authenticate(identifier, false, function (error, authUrl) {

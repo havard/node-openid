@@ -26,25 +26,30 @@
  * vim: set sw=2 ts=2 et tw=80 : 
  */
 
-const { access } = require('fs');
 
 var Buffer = require('buffer').Buffer,
   crypto = require('crypto'),
   http = require('./http'),
-  querystring = require('querystring'),
-  url = require('url'),
+  sax = require('sax'),
   xrds = require('./lib/xrds');
 
 // Without a prototype, so that keys such as "constructor" are not found
 var _associations = Object.create(null);
-var _discoveries = Object.create(null);
+var _discoveries = new Map();
 var _nonces = Object.create(null);
 
 var OPENID_2_NS = 'http://specs.openid.net/auth/2.0';
 var OPENID_1_NS = ['http://openid.net/signon/1.1', 'http://openid.net/signon/1.0'];
+var OPENID1_CLAIMED_ID_PARAM = 'openid1_claimed_id';
+var OPENID1_NONCE_PARAM = 'openid1_nonce';
+
+// How long the default store keeps discovered information, and how much
+var DISCOVERY_CACHE_LIFETIME = 60 * 60 * 1000;
+var DISCOVERY_CACHE_SIZE = 1000;
 var _noncesPruned = 0;
 
 var AX_MAX_VALUES_COUNT = 1000;
+var MAX_POST_SIZE = 64 * 1024;
 
 var openid = exports;
 
@@ -186,17 +191,29 @@ openid.removeAssociation = function (handle) {
   return true;
 }
 
+// The default store for discovered information is a cache: entries expire,
+// and the oldest are dropped when there are too many, so that it cannot grow
+// without bound. Information that is no longer there is discovered again.
 openid.saveDiscoveredInformation = function (key, provider, callback) {
-  _discoveries[key] = provider;
+  _discoveries.delete(key);
+  _discoveries.set(key, { provider: provider, expires: Date.now() + DISCOVERY_CACHE_LIFETIME });
+  while (_discoveries.size > DISCOVERY_CACHE_SIZE) {
+    _discoveries.delete(_discoveries.keys().next().value);
+  }
   return callback(null);
 }
 
 openid.loadDiscoveredInformation = function (key, callback) {
-  if (!_isDef(_discoveries[key])) {
+  var entry = _discoveries.get(key);
+  if (!entry) {
+    return callback(null, null);
+  }
+  if (entry.expires <= Date.now()) {
+    _discoveries.delete(key);
     return callback(null, null);
   }
 
-  return callback(null, _discoveries[key]);
+  return callback(null, entry.provider);
 }
 
 // Saves a nonce so that the assertion it came with cannot be used again.
@@ -222,27 +239,55 @@ openid.saveNonce = function (nonce, expiry_time_in_seconds, callback) {
   return callback(null, true);
 }
 
-var _buildUrl = function (theUrl, params) {
-  theUrl = url.parse(theUrl, true);
-  delete theUrl['search'];
-  if (params) {
-    if (!theUrl.query) {
-      theUrl.query = params;
-    }
-    else {
-      for (var key in params) {
-        if (hasOwnProperty(params, key)) {
-          theUrl.query[key] = params[key];
-        }
+// Parses an absolute http(s) URL. Returns null for anything else.
+var _parseUrl = function (value) {
+  if (typeof value !== 'string') {
+    return null;
+  }
+  try {
+    var parsed = new URL(value);
+    return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
+  }
+  catch (e) {
+    return null;
+  }
+}
+
+// Parses a query string into an object without a prototype. Returns null if
+// an openid.* parameter occurs more than once, since it is then not clear
+// which value the provider signed.
+var _parseQuery = function (query) {
+  var params = Object.create(null);
+  var valid = true;
+  new URLSearchParams(query).forEach(function (value, key) {
+    if (key in params) {
+      if (key.indexOf('openid.') === 0) {
+        valid = false;
       }
+      return;
+    }
+    params[key] = value;
+  });
+  return valid ? params : null;
+}
+
+// Adds query parameters to an http(s) URL. Returns null if it is not one.
+var _buildUrl = function (theUrl, params) {
+  var parsed = _parseUrl(theUrl);
+  if (!parsed) {
+    return null;
+  }
+  for (var key in params) {
+    if (hasOwnProperty(params, key)) {
+      parsed.searchParams.set(key, params[key]);
     }
   }
-
-  return url.format(theUrl);
+  return parsed.toString();
 }
+
 var _decodePostData = function (data) {
   var lines = data.split('\n');
-  var result = {};
+  var result = Object.create(null);
   for (var i = 0; i < lines.length; i++) {
     var line = lines[i];
     if (line.length > 0 && line[line.length - 1] == '\r') {
@@ -288,6 +333,11 @@ var _parseXrds = function (xrdsUrl, xrdsData) {
     var service = services[i];
     var provider = {};
 
+    // The endpoint is where the user is sent, and where this server sends
+    // requests, so it must be an http(s) URL
+    if (!_parseUrl(service.uri)) {
+      continue;
+    }
     provider.endpoint = service.uri;
     // The claimed identifier is never taken from the XRDS document, which is
     // under the control of whoever the identifier belongs to and could name
@@ -313,79 +363,122 @@ var _parseXrds = function (xrdsUrl, xrdsData) {
   return providers;
 }
 
-// Finds the attribute text of every <name ...> tag in html. Each part of the
-// page is scanned once: the lazy regular expressions used here before took
-// cubic time on pages with many unclosed tags.
-var _findTags = function (html, name) {
-  var tagRegex = new RegExp('<' + name + '(\\s[^<>]*)>', 'ig');
-  var tags = [];
-  var match;
-  while ((match = tagRegex.exec(html))) {
-    tags.push(match[1]);
+// Elements that can be in the head of an HTML page. The first other element
+// means that the head has ended, whether it was closed or not.
+var HTML_HEAD_ELEMENTS = { html: true, head: true, title: true, meta: true, link: true, base: true, style: true, script: true, noscript: true, template: true };
+
+// Returns the attributes of the meta and link elements in the head of an
+// HTML page. Only the head counts: the body of a page often has content
+// from other people than the owner of the page.
+var _findHeadElements = function (html) {
+  var found = { meta: [], link: [] };
+  var parser = sax.parser(false, { lowercase: true });
+  var inHead = true;
+  // The element whose content is text and not markup, while inside one.
+  // The parser only knows this about script.
+  var textElement = null;
+
+  parser.onerror = function () {
+    parser.error = null;
+    parser.resume();
+  };
+
+  parser.onopentag = function (node) {
+    if (!inHead || textElement) {
+      return;
+    }
+    if (HTML_HEAD_ELEMENTS[node.name] !== true) {
+      inHead = false;
+    }
+    else if (node.name === 'meta' || node.name === 'link') {
+      found[node.name].push(node.attributes);
+    }
+    else if (node.name === 'title' || node.name === 'style' || node.name === 'template') {
+      textElement = node.name;
+    }
+  };
+
+  parser.onclosetag = function (name) {
+    if (textElement) {
+      if (name === textElement) {
+        textElement = null;
+      }
+      return;
+    }
+    if (name === 'head') {
+      inHead = false;
+    }
+  };
+
+  parser.ontext = function (text) {
+    // Text that is not in a title or the like starts the body
+    if (inHead && !textElement && /\S/.test(text)) {
+      inHead = false;
+    }
+  };
+
+  try {
+    parser.write(html.substring(0, xrds.MAX_PARSED_LENGTH)).close();
   }
-  return tags;
+  catch (e) {
+    // What was read before the parser gave up is used
+  }
+
+  return found;
 }
 
-var _matchMetaTag = function (html) {
-  var tags = _findTags(html, 'meta');
-  for (var i = 0; i < tags.length; i++) {
-    if (!/http-equiv=["']x-xrds-location["']/i.test(tags[i])) {
-      continue;
-    }
-    var contentMatches = /content=["']([^"']*)["']/i.exec(tags[i]);
-    if (contentMatches) {
-      return contentMatches[1];
+var _matchMetaTag = function (head) {
+  for (var i = 0; i < head.meta.length; i++) {
+    var meta = head.meta[i];
+    if (typeof meta['http-equiv'] === 'string' && meta['http-equiv'].toLowerCase() === 'x-xrds-location' && meta.content) {
+      return meta.content.replace(/^\s+|\s+$/g, '');
     }
   }
 
   return null;
 }
 
-var _matchLinkTag = function (html, rel) {
-  var tags = _findTags(html, 'link');
-  for (var i = 0; i < tags.length; i++) {
-    var relMatches = /rel=["']([^"']*)["']/i.exec(tags[i]);
-    if (!relMatches || relMatches[1].toLowerCase().indexOf(rel) === -1) {
+// The href of the first link element whose rel has the given token
+var _matchLinkTag = function (head, rel) {
+  for (var i = 0; i < head.link.length; i++) {
+    var link = head.link[i];
+    if (typeof link.rel !== 'string' || link.rel.toLowerCase().split(/\s+/).indexOf(rel) === -1) {
       continue;
     }
-    var href = /href=["']([^"']*)["']/i.exec(tags[i]);
-    return href ? href[1] : null;
+    return typeof link.href === 'string' ? link.href.replace(/^\s+|\s+$/g, '') : null;
   }
 
   return null;
 }
 
 var _parseHtml = function (htmlUrl, html, callback, hops) {
-  var metaUrl = _matchMetaTag(html);
+  var head = _findHeadElements(html);
+  var metaUrl = _matchMetaTag(head);
   if (metaUrl != null) {
     return _resolveXri(metaUrl, callback, hops + 1);
   }
 
-  var provider = _matchLinkTag(html, 'openid2.provider');
-  if (provider == null) {
-    provider = _matchLinkTag(html, 'openid.server');
-    if (provider == null) {
-      callback(null);
-    }
-    else {
-      var localId = _matchLinkTag(html, 'openid.delegate');
-      callback([{
-        version: 'http://openid.net/signon/1.1',
-        endpoint: provider,
-        claimedIdentifier: htmlUrl,
-        localIdentifier: localId
-      }]);
-    }
+  var version = 'http://specs.openid.net/auth/2.0/signon';
+  var endpoint = _matchLinkTag(head, 'openid2.provider');
+  var localId = _matchLinkTag(head, 'openid2.local_id');
+  if (endpoint == null) {
+    version = 'http://openid.net/signon/1.1';
+    endpoint = _matchLinkTag(head, 'openid.server');
+    localId = _matchLinkTag(head, 'openid.delegate');
   }
-  else {
-    var localId = _matchLinkTag(html, 'openid2.local_id');
-    callback([{
-      version: 'http://specs.openid.net/auth/2.0/signon',
-      endpoint: provider,
-      claimedIdentifier: htmlUrl,
-      localIdentifier: localId
-    }]);
+
+  // The endpoint is where the user is sent, and where this server sends
+  // requests, so it must be an http(s) URL
+  if (!_parseUrl(endpoint)) {
+    return callback(null);
   }
+
+  callback([{
+    version: version,
+    endpoint: endpoint,
+    claimedIdentifier: htmlUrl,
+    localIdentifier: localId || null
+  }]);
 }
 
 var _parseHostMeta = function (hostMeta, callback) {
@@ -462,7 +555,10 @@ var _resolveHtml = function (identifier, callback, hops, data) {
 }
 
 var _resolveHostMeta = function (identifier, strict, callback, fallBackToProxy) {
-  var host = url.parse(identifier);
+  var host = _parseUrl(identifier);
+  if (!host) {
+    return callback(null);
+  }
   var hostMetaUrl;
   if (fallBackToProxy && !strict) {
     hostMetaUrl = 'https://www.google.com/accounts/o8/.well-known/host-meta?hd=' + host.host;
@@ -612,13 +708,14 @@ openid.associate = function (provider, callback, strict, algorithm) {
     }
 
     if (data.error) {
-      callback({ message: data.error }, data);
+      return callback({ message: data.error }, data);
     }
-    else {
-      var secret = null;
 
-      var hashAlgorithm = algorithm.indexOf('256') !== -1 ? 'sha256' : 'sha1';
-
+    var hashAlgorithm = algorithm.indexOf('256') !== -1 ? 'sha256' : 'sha1';
+    var secret = null;
+    // The response is from a provider that the user chose, so it may be
+    // anything: no value in it can be relied on to be present or valid
+    try {
       if (algorithm.indexOf('no-encryption') !== -1) {
         secret = data.mac_key;
       }
@@ -631,9 +728,26 @@ openid.associate = function (provider, callback, strict, algorithm) {
         var encMacKey = _base64decode(data.enc_mac_key);
         secret = _base64encode(_xor(encMacKey, sharedSecret));
       }
+    }
+    catch (e) {
+      secret = null;
+    }
 
-      if (!_isDef(data.assoc_handle)) {
-        return callback({ message: 'OpenID provider does not seem to support association; you need to use stateless mode' }, null);
+    if (typeof data.assoc_handle !== 'string' || !data.assoc_handle) {
+      return callback({ message: 'OpenID provider does not seem to support association; you need to use stateless mode' }, null);
+    }
+    if (typeof secret !== 'string' || !secret) {
+      return callback({ message: 'Invalid association response from OpenID provider' }, null);
+    }
+
+    // A provider chooses its own handles, so it could choose one that is in
+    // use for another provider. Such an association is not saved.
+    openid.loadAssociation(data.assoc_handle, function (error, existing) {
+      if (error) {
+        return callback({ message: 'Error loading association' }, null);
+      }
+      if (existing && (!existing.provider || existing.provider.endpoint !== provider.endpoint)) {
+        return callback({ message: 'Association handle from OpenID provider is already in use' }, null);
       }
 
       openid.saveAssociation(provider, hashAlgorithm,
@@ -643,7 +757,7 @@ openid.associate = function (provider, callback, strict, algorithm) {
           }
           callback(null, data);
         });
-    }
+    });
   });
 }
 
@@ -702,9 +816,7 @@ openid.authenticate = function (identifier, returnUrl, realm, immediate, statele
         var provider = providers[providerIndex];
 
         if (provider.claimedIdentifier) {
-          var useLocalIdentifierAsKey = provider.version.indexOf('2.0') === -1 && provider.localIdentifier && provider.claimedIdentifier != provider.localIdentifier;
-
-          return openid.saveDiscoveredInformation(useLocalIdentifierAsKey ? provider.localIdentifier : provider.claimedIdentifier,
+          return openid.saveDiscoveredInformation(provider.claimedIdentifier,
             provider, function (error) {
               if (error) {
                 return callback(error);
@@ -790,6 +902,19 @@ var _requestAuthentication = function (provider, assoc_handle, returnUrl, realm,
   if (returnUrl) {
     // Value should be missing if RP does not want
     // user to be sent back
+    if (provider.version.indexOf('2.0') === -1) {
+      // An OpenID 1.x response does not say which claimed identifier it is
+      // for, so the return URL, which the provider signs, carries it
+      // OpenID 1.x responses have no nonce either, so the return URL also
+      // carries one of ours
+      var claimed = {};
+      claimed[OPENID1_CLAIMED_ID_PARAM] = provider.claimedIdentifier;
+      claimed[OPENID1_NONCE_PARAM] = new Date().toISOString().replace(/\.\d+Z$/, 'Z') + crypto.randomBytes(12).toString('hex');
+      returnUrl = _buildUrl(returnUrl, claimed);
+      if (!returnUrl) {
+        return callback({ message: 'Invalid return URL' });
+      }
+    }
     params['openid.return_to'] = returnUrl;
   }
 
@@ -805,7 +930,11 @@ var _requestAuthentication = function (provider, assoc_handle, returnUrl, realm,
     return callback({ message: 'No return URL or realm specified' });
   }
 
-  callback(null, _buildUrl(provider.endpoint, params));
+  var authUrl = _buildUrl(provider.endpoint, params);
+  if (!authUrl) {
+    return callback({ message: 'Invalid OpenID provider endpoint' });
+  }
+  callback(null, authUrl);
 }
 
 openid.verifyAssertion = function (requestOrUrl, originalReturnUrl, callback, stateless, extensions, strict) {
@@ -816,14 +945,23 @@ openid.verifyAssertion = function (requestOrUrl, originalReturnUrl, callback, st
       if ((requestOrUrl.headers['content-type'] || '').toLowerCase().indexOf('application/x-www-form-urlencoded') === 0) {
         // POST response received
         var data = '';
+        var tooLarge = false;
 
         requestOrUrl.on('data', function (chunk) {
-          data += chunk;
+          if (data.length + chunk.length > MAX_POST_SIZE) {
+            tooLarge = true;
+            data = '';
+          }
+          else if (!tooLarge) {
+            data += chunk;
+          }
         });
 
         requestOrUrl.on('end', function () {
-          var params = querystring.parse(data);
-          return _verifyAssertionData(params, callback, stateless, extensions, strict);
+          if (tooLarge) {
+            return callback({ message: 'Invalid POST response from OpenID provider' });
+          }
+          return _verifyAssertionParams(_parseQuery(data), originalReturnUrl, callback, stateless, extensions, strict);
         });
       }
       else {
@@ -838,45 +976,66 @@ openid.verifyAssertion = function (requestOrUrl, originalReturnUrl, callback, st
     assertionUrl = requestOrUrl.url;
   }
 
-  assertionUrl = url.parse(assertionUrl, true);
-  var params = assertionUrl.query;
+  if (typeof assertionUrl !== 'string') {
+    return callback({ message: 'Assertion request is malformed' });
+  }
 
-  if (!_verifyReturnUrl(assertionUrl, originalReturnUrl)) {
+  // The URL may be relative (as in request.url), so take the query as it is
+  var query = assertionUrl.split('#')[0];
+  var queryStart = query.indexOf('?');
+  query = queryStart === -1 ? '' : query.substring(queryStart + 1);
+  return _verifyAssertionParams(_parseQuery(query), originalReturnUrl, callback, stateless, extensions, strict);
+}
+
+// Common to responses received by GET and by POST
+var _verifyAssertionParams = function (params, originalReturnUrl, callback, stateless, extensions, strict) {
+  if (!params) {
+    return callback({ message: 'Assertion request is malformed' });
+  }
+  if (!_verifyReturnUrl(params, originalReturnUrl)) {
     return callback({ message: 'Invalid return URL' });
   }
   return _verifyAssertionData(params, callback, stateless, extensions, strict);
 }
 
-var _verifyReturnUrl = function (assertionUrl, originalReturnUrl) {
-  var receivedReturnUrl = assertionUrl.query['openid.return_to'];
-  if (!_isDef(receivedReturnUrl)) {
-    return false;
-  }
-
-  receivedReturnUrl = url.parse(receivedReturnUrl, true);
+var _verifyReturnUrl = function (params, originalReturnUrl) {
+  var receivedReturnUrl = _parseUrl(params['openid.return_to']);
   if (!receivedReturnUrl) {
     return false;
   }
-  originalReturnUrl = url.parse(originalReturnUrl, true);
+  originalReturnUrl = _parseUrl(originalReturnUrl);
   if (!originalReturnUrl) {
     return false;
   }
 
   if (originalReturnUrl.protocol !== receivedReturnUrl.protocol || // Verify scheme against original return URL
     originalReturnUrl.host !== receivedReturnUrl.host || // Verify authority against original return URL
-    originalReturnUrl.pathname !== receivedReturnUrl.pathname) { // Verify path against current request URL
+    originalReturnUrl.pathname !== receivedReturnUrl.pathname) { // Verify path against original return URL
     return false;
   }
 
-  // Any query parameters that are present in the "openid.return_to" URL MUST also be present 
-  // with the same values in the URL of the HTTP request the RP received
-  for (var param in receivedReturnUrl.query) {
-    if (hasOwnProperty(receivedReturnUrl.query, param) && receivedReturnUrl.query[param] !== originalReturnUrl.query[param]) {
+  // Any query parameters that are present in the "openid.return_to" URL MUST
+  // also be present with the same values in the original return URL, except
+  // for the ones that authentication adds for OpenID 1.x
+  var receivedQuery = _parseQuery(receivedReturnUrl.search);
+  var originalQuery = _parseQuery(originalReturnUrl.search);
+  if (!receivedQuery || !originalQuery) {
+    return false;
+  }
+  for (var param in receivedQuery) {
+    if (param !== OPENID1_CLAIMED_ID_PARAM && param !== OPENID1_NONCE_PARAM && receivedQuery[param] !== originalQuery[param]) {
       return false;
     }
   }
 
   return true;
+}
+
+// The claimed identifier that authentication put in the return URL of an
+// OpenID 1.x request. The return URL is signed by the provider.
+var _getOpenId1ClaimedIdentifier = function (params) {
+  var returnUrl = _parseUrl(params['openid.return_to']);
+  return (returnUrl && returnUrl.searchParams.get(OPENID1_CLAIMED_ID_PARAM)) || undefined;
 }
 
 // Whether the response is an OpenID 2.0 response. Other values of openid.ns
@@ -898,10 +1057,6 @@ var _verifyAssertionData = function (params, callback, stateless, extensions, st
   var ns = params['openid.ns'];
   if (_isDef(ns) && ns !== OPENID_2_NS && OPENID_1_NS.indexOf(ns) === -1) {
     return callback({ message: 'Unsupported OpenID version in response' }, { authenticated: false });
-  }
-
-  if (!_invalidateAssociationHandleIfRequested(params)) {
-    return callback({ message: 'Unable to invalidate association handle' });
   }
 
   if (!_checkNonce(params)) {
@@ -929,86 +1084,116 @@ var _getAssertionError = function (params) {
     return 'Assertion request is malformed';
   }
   else if (params['openid.mode'] == 'error') {
-    return params['openid.error'];
+    return params['openid.error'] || 'Error response from OpenID provider';
   }
   else if (params['openid.mode'] == 'cancel') {
     return 'Authentication cancelled';
+  }
+  else if (params['openid.mode'] == 'setup_needed') {
+    return 'Authentication requires interaction with the user';
+  }
+  else if (params['openid.mode'] != 'id_res') {
+    return 'Response is not an authentication response';
   }
 
   return null;
 }
 
-var _invalidateAssociationHandleIfRequested = function (params) {
-  if (params['is_valid'] == 'true' && _isDef(params['openid.invalidate_handle'])) {
-    if (!openid.removeAssociation(params['openid.invalidate_handle'])) {
-      return false;
+var NONCE_MAX_SKEW = 300000; // 5 minutes
+// An OpenID 1.x nonce is made when the user is sent to the provider, so it
+// must stay valid for as long as signing in there may take
+var OPENID1_NONCE_MAX_AGE = 3600000; // 1 hour
+
+// The nonce of the response, its key in the nonce store and how old it may
+// be. For OpenID 2.0 it is the provider's, for OpenID 1.x the one that
+// authentication put in the return URL. Null if the response has none.
+var _getNonce = function (params) {
+  var nonce, key, maxAge;
+  if (_isOpenId2Response(params)) {
+    nonce = params['openid.response_nonce'];
+    // Nonces are unique per OP endpoint
+    key = params['openid.op_endpoint'] + ' ' + nonce;
+    maxAge = NONCE_MAX_SKEW;
+  }
+  else {
+    var returnUrl = _parseUrl(params['openid.return_to']);
+    nonce = returnUrl && returnUrl.searchParams.get(OPENID1_NONCE_PARAM);
+    if (!nonce) {
+      return null;
     }
+    key = 'openid1 ' + nonce;
+    maxAge = OPENID1_NONCE_MAX_AGE;
   }
 
-  return true;
-}
-
-var NONCE_MAX_SKEW = 300000; // 5 minutes
-
-var _getNonceTimestamp = function (params) {
-  var nonce = params['openid.response_nonce'];
   // At most 255 printable, non-whitespace ASCII characters
   if (typeof nonce !== 'string' || !/^[\x21-\x7e]{1,255}$/.test(nonce)) {
-    return null;
+    return { valid: false };
   }
 
   var timestampEnd = nonce.indexOf('Z');
-  if (timestampEnd == -1) {
-    return null;
+  var timestamp = timestampEnd === -1 ? NaN : Date.parse(nonce.substring(0, timestampEnd + 1));
+  if (isNaN(timestamp)) {
+    return { valid: false };
   }
 
-  var timestamp = Date.parse(nonce.substring(0, timestampEnd + 1));
-  return isNaN(timestamp) ? null : timestamp;
+  var age = Date.now() - timestamp;
+  return {
+    valid: age <= maxAge && age >= -NONCE_MAX_SKEW,
+    key: key,
+    // The nonce can be forgotten once it is too old to be accepted
+    expiry: Math.max(Math.ceil((maxAge - age) / 1000), 1)
+  };
 }
 
 // Checks that the nonce is well-formed and recent. Whether it is replayed is
 // checked by _saveNonce, after the signature has been verified.
 var _checkNonce = function (params) {
-  if (!_isOpenId2Response(params)) {
-    return true; // OpenID 1.1 has no nonce
+  var nonce = _getNonce(params);
+  if (nonce === null) {
+    // Only an OpenID 1.x response to a request that was made before the
+    // return URL carried a nonce
+    return !_isOpenId2Response(params);
   }
-
-  var timestamp = _getNonceTimestamp(params);
-  return timestamp !== null && Math.abs(Date.now() - timestamp) <= NONCE_MAX_SKEW;
+  return nonce.valid;
 }
 
 var _saveNonce = function (params, callback) {
-  if (!_isOpenId2Response(params)) {
-    return callback(null, true); // OpenID 1.1 has no nonce
+  var nonce = _getNonce(params);
+  if (nonce === null) {
+    return callback(null, !_isOpenId2Response(params));
   }
-
-  // Nonces are unique per OP endpoint, and can be forgotten once their
-  // timestamp is too old to be accepted
-  var key = params['openid.op_endpoint'] + ' ' + params['openid.response_nonce'];
-  var expiry = Math.ceil((_getNonceTimestamp(params) + NONCE_MAX_SKEW - Date.now()) / 1000);
-  openid.saveNonce(key, Math.max(expiry, 1), callback);
+  if (!nonce.valid) {
+    return callback(null, false);
+  }
+  openid.saveNonce(nonce.key, nonce.expiry, callback);
 }
 
 var _verifyDiscoveredInformation = function (params, stateless, extensions, strict, callback) {
-  var claimedIdentifier = params['openid.claimed_id'];
+  var claimedIdentifier;
   var useLocalIdentifierAsKey = false;
-  if (!_isDef(claimedIdentifier)) {
-    if (!_isOpenId2Response(params)) {
-      // OpenID 1.0/1.1 response without a claimed identifier
-      // We need to load discovered information using the
-      // local identifier
-      useLocalIdentifierAsKey = true;
-    }
-    else {
-      // OpenID 2.0+:
+  if (_isOpenId2Response(params)) {
+    claimedIdentifier = params['openid.claimed_id'];
+    if (!_isDef(claimedIdentifier)) {
       // If there is no claimed identifier, then the
       // assertion is not about an identity
       return callback(null, { authenticated: false });
     }
   }
+  else {
+    // OpenID 1.0/1.1: the claimed identifier is the one that authentication
+    // put in the return URL
+    claimedIdentifier = _getOpenId1ClaimedIdentifier(params) || params['openid.claimed_id'];
+    if (!_isDef(claimedIdentifier)) {
+      // A response to a request made before the return URL carried the
+      // claimed identifier. Discovered information was then saved under
+      // the local identifier.
+      useLocalIdentifierAsKey = true;
+      claimedIdentifier = params['openid.identity'];
+    }
+  }
 
-  if (useLocalIdentifierAsKey) {
-    claimedIdentifier = params['openid.identity'];
+  if (typeof claimedIdentifier !== 'string' || !claimedIdentifier) {
+    return callback({ message: 'No claimed identifier in response' }, { authenticated: false });
   }
 
   claimedIdentifier = _getCanonicalClaimedIdentifier(claimedIdentifier);
@@ -1064,6 +1249,13 @@ var _verifyAssertionAgainstProviders = function (providers, params, stateless, e
       return callback({ message: 'Identity in assertion response does not match discovered local identifier' });
     }
 
+    // The claimed identifier in the return URL of an OpenID 1.x response must
+    // be the one that the discovered information is for
+    var askedFor = _isOpenId2Provider(provider) ? undefined : _getOpenId1ClaimedIdentifier(params);
+    if (_isDef(askedFor) && _getCanonicalClaimedIdentifier(askedFor) != _getCanonicalClaimedIdentifier(provider.claimedIdentifier)) {
+      return callback({ message: 'Claimed identifier in return URL does not match discovered claimed identifier' });
+    }
+
     // An OpenID 1.x response only says who the user is through openid.identity,
     // so it must be the identity that was asked for: the local identifier, or
     // else the claimed identifier, of the discovered provider
@@ -1113,7 +1305,10 @@ var _checkSignature = function (params, provider, stateless, callback) {
     return callback({ message: 'Signature does not cover all fields that are required to be signed' }, { authenticated: false });
   }
 
-  if (stateless) {
+  // A provider that no longer accepts the association it was asked to use
+  // says so with openid.invalidate_handle, and has then signed with a key of
+  // its own. Such a response can only be verified by asking the provider.
+  if (stateless || _isDef(params['openid.invalidate_handle'])) {
     _checkSignatureUsingProvider(params, provider, callback);
   }
   else {
@@ -1201,15 +1396,32 @@ var _checkSignatureUsingAssociation = function (params, provider, callback) {
       message += param + ':' + value + '\n';
     }
 
-    var hmac = crypto.createHmac(association.type, _buffer(association.secret, 'base64'));
-    hmac.update(message, 'utf8');
-    var ourSignature = hmac.digest('base64');
+    var valid = false;
+    try {
+      var hmac = crypto.createHmac(association.type, _buffer(association.secret, 'base64'));
+      hmac.update(message, 'utf8');
+      var ourSignature = _buffer(hmac.digest('base64'), 'utf8');
+      var theirSignature = _buffer(String(params['openid.sig']), 'utf8');
+      valid = ourSignature.length === theirSignature.length && crypto.timingSafeEqual(ourSignature, theirSignature);
+    }
+    catch (e) {
+      valid = false; // The association is not usable
+    }
 
-    if (ourSignature == params['openid.sig']) {
+    if (valid) {
       callback(null, { authenticated: true, claimedIdentifier: _isOpenId2Provider(provider) ? params['openid.claimed_id'] : provider.claimedIdentifier });
     }
     else {
       callback({ message: 'Invalid signature' }, { authenticated: false });
+    }
+  });
+}
+
+// Removes an association that its provider has declared invalid
+var _invalidateAssociation = function (handle, provider) {
+  openid.loadAssociation(handle, function (error, association) {
+    if (!error && association && association.provider && association.provider.endpoint === provider.endpoint) {
+      openid.removeAssociation(handle);
     }
   });
 }
@@ -1232,6 +1444,9 @@ var _checkSignatureUsingProvider = function (params, provider, callback) {
     }
     else {
       data = _decodePostData(data);
+      if (typeof data['invalidate_handle'] === 'string' && data['invalidate_handle']) {
+        _invalidateAssociation(data['invalidate_handle'], provider);
+      }
       if (data['is_valid'] == 'true') {
         return callback(null, { authenticated: true, claimedIdentifier: _isOpenId2Provider(provider) ? params['openid.claimed_id'] : provider.claimedIdentifier });
       }
@@ -1488,7 +1703,6 @@ openid.PAPE = function PAPE(options) {
       this.requestParams['openid.pape.' + k] = options[k];
     }
   }
-  var util = require('util');
 };
 
 /* you can express multiple pape 'preferred_auth_policies', so replace each

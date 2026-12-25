@@ -30,8 +30,6 @@ Here's a very simple server using OpenID for Node.js for authentication:
 
 ```javascript
 var openid = require('openid');
-var url = require('url');
-var querystring = require('querystring');
 var relyingParty = new openid.RelyingParty(
     'http://example.com/verify', // Verification URL (yours)
     null, // Realm (optional, specifies realm for OpenID authentication)
@@ -43,12 +41,11 @@ var relyingParty = new openid.RelyingParty(
 var server = require('http').createServer(
     function(req, res)
     {
-        var parsedUrl = url.parse(req.url);
+        var parsedUrl = new URL(req.url, 'http://example.com');
         if(parsedUrl.pathname == '/authenticate')
         { 
           // User supplied identifier
-          var query = querystring.parse(parsedUrl.query);
-          var identifier = query.openid_identifier;
+          var identifier = parsedUrl.searchParams.get('openid_identifier');
 
           // Resolve identifier, associate, and build authentication URL
           relyingParty.authenticate(identifier, false, function(error, authUrl)
@@ -135,7 +132,7 @@ The default stores keep their state in the memory of one process. If your applic
 The verification of a positive assertion (i.e. an authenticated user) can be sped up significantly by avoiding the need for additional provider discoveries when possible. In order to achieve, this speed-up, node-openid needs to cache its discovered providers. You can mix-in two functions to override the default cache, which is an in-memory cache utilizing a simple object store:
   
   - `saveDiscoveredInformation(key, provider, callback)` is used when saving a discovered provider.  The following behavior is required:
-    - The `key` parameter should be uses as a key for storing the provider - it will be used as the lookup key when loading the provider. (Currently, the key is either a claimed identifier or an OP-local identifier, depending on the OpenID context.)
+    - The `key` parameter should be used as a key for storing the provider - it will be used as the lookup key when loading the provider. (The key is the claimed identifier.)
     - When saving fails for some reason, `callback(error)` is called with `error` being an error object specifying what failed.
     - When saving succeeds, `callback(null)` is called.
 
@@ -143,6 +140,12 @@ The verification of a positive assertion (i.e. an authenticated user) can be spe
       - When no provider is found for the identifier, `callback(null, null)` is called (i.e. it is not an error to not have any data to return).
       - When loading fails for some reason, `callback(error, null)` is called with `error` being an error string specifying why loading failed.
       - When loading succeeds, `callback(null, provider)` is called with the exact provider object that was previously stored using `saveDiscoveredInformation`.
+
+The default cache keeps at most 1000 providers, each for at most an hour. A provider that is no longer in the cache is discovered again when an assertion for its identifier is verified.
+
+## OpenID 1.x and the return URL
+
+An OpenID 1.0/1.1 response says neither which claimed identifier it is for, nor does it have a nonce. When authenticating with an OpenID 1.x provider, the library therefore adds two query parameters of its own to the return URL, `openid1_claimed_id` and `openid1_nonce`, which the provider signs along with the rest of the return URL. They come back in the request to your verification URL and need no handling on your part. A login with an OpenID 1.x provider must be completed within an hour.
 
 ## Proxy Support
 `node-openid` makes HTTP and HTTPS requests during authentication. You can have these

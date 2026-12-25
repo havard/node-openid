@@ -24,49 +24,63 @@
  */
 
 const axios = require('axios').default;
-const stringify = require("qs").stringify;
 
 // Discovery documents and provider responses are small. Bound what we accept
 // from servers that the identifier (and so the user) chooses.
 const TIMEOUT = 30000;
 const MAX_RESPONSE_SIZE = 1024 * 1024;
 
-
-exports.get = (getUrl, params, callback, redirects) => {
-    axios.get(getUrl, {
-        maxRedirects: redirects || 5,
+// Calls back exactly once with (data, headers, statusCode). The data is the
+// response body as a string, whatever its content type. If the request
+// failed, data is null and statusCode is undefined.
+const request = (options, callback) => {
+    // Only http(s): the HTTP client also understands other kinds of URLs,
+    // such as data: URLs, which are of no use here
+    if (typeof options.url !== 'string' || !/^https?:\/\//i.test(options.url)) {
+        return callback(null, {}, undefined);
+    }
+    axios(Object.assign({
+        maxRedirects: 5,
         timeout: TIMEOUT,
         maxContentLength: MAX_RESPONSE_SIZE,
-        qs: params,
-        headers: {
-            'Accept': 'application/xrds+xml,text/html,text/plain,*/*;q=0.9'
-        },
-        transformResponse: a => a
-    }).then(result => {
-        callback(result.data, result.headers, result.status);
-    }).catch(err => {
-        callback(err);
-    });
+        responseType: 'text',
+        transformResponse: data => data,
+        validateStatus: () => true
+    }, options)).then(
+        response => [typeof response.data === 'string' ? response.data : null, response.headers || {}, response.status],
+        () => [null, {}, undefined]
+    ).then(result => callback(result[0], result[1], result[2]))
+        // An exception from the callback must not become an unhandled
+        // rejection, which would end the process
+        .catch(() => { });
 };
 
-exports.post = function (postUrl, data, callback, redirects) {
-    const options = {
-        method: "POST",
+exports.get = (getUrl, params, callback, redirects) => {
+    request({
+        method: 'GET',
+        url: getUrl,
+        maxRedirects: redirects || 5,
+        params: params || undefined,
+        headers: {
+            'Accept': 'application/xrds+xml,text/html,text/plain,*/*;q=0.9'
+        }
+    }, callback);
+};
+
+exports.post = (postUrl, data, callback, redirects) => {
+    const body = new URLSearchParams();
+    for (const key of Object.keys(data || {})) {
+        if (data[key] !== undefined && data[key] !== null) {
+            body.append(key, data[key]);
+        }
+    }
+    request({
+        method: 'POST',
         url: postUrl,
         maxRedirects: redirects || 5,
-        timeout: TIMEOUT,
-        maxContentLength: MAX_RESPONSE_SIZE,
-        data: stringify(data),
+        data: body.toString(),
         headers: {
             'Content-Type': 'application/x-www-form-urlencoded'
         }
-    };
-    axios(options).then(response =>
-        callback(response.data, response.headers, response.status)
-    ).catch(err => {
-        if (err.response) {
-            callback(err.response.data, err.response.headers, err.response.status);
-        }
-        callback(err)
-    });
+    }, callback);
 };
