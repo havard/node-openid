@@ -1,3 +1,4 @@
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
 const http = require('http');
 const openid = require('../openid');
 const xrds = require('../lib/xrds');

@@ -23,64 +23,148 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  */
 
-const axios = require('axios').default;
+const http = require('http');
+const https = require('https');
+const zlib = require('zlib');
 
 // Discovery documents and provider responses are small. Bound what we accept
 // from servers that the identifier (and so the user) chooses.
 const TIMEOUT = 30000;
 const MAX_RESPONSE_SIZE = 1024 * 1024;
+const MAX_REDIRECTS = 5;
 
-// Calls back exactly once with (data, headers, statusCode). The data is the
-// response body as a string, whatever its content type. If the request
-// failed, data is null and statusCode is undefined.
-const request = (options, callback) => {
-    // Only http(s): the HTTP client also understands other kinds of URLs,
-    // such as data: URLs, which are of no use here
-    if (typeof options.url !== 'string' || !/^https?:\/\//i.test(options.url)) {
-        return callback(null, {}, undefined);
+const parseUrl = (value, base) => {
+    try {
+        const parsed = new URL(value, base);
+        return parsed.protocol === 'http:' || parsed.protocol === 'https:' ? parsed : null;
     }
-    axios(Object.assign({
-        maxRedirects: 5,
-        timeout: TIMEOUT,
-        maxContentLength: MAX_RESPONSE_SIZE,
-        responseType: 'text',
-        transformResponse: data => data,
-        validateStatus: () => true
-    }, options)).then(
-        response => [typeof response.data === 'string' ? response.data : null, response.headers || {}, response.status],
-        () => [null, {}, undefined]
-    ).then(result => callback(result[0], result[1], result[2]))
-        // An exception from the callback must not become an unhandled
-        // rejection, which would end the process
-        .catch(() => { });
+    catch (e) {
+        return null;
+    }
+};
+
+// Calls back exactly once with (data, headers, statusCode, finalUrl). The
+// data is the response body as a string, whatever its content type, and
+// finalUrl is the URL that answered, which differs from the one requested
+// if there were redirects. If the request failed, data is null, headers is
+// empty and statusCode and finalUrl are undefined.
+//
+// Only http(s) URLs are requested, also when redirected. The whole exchange,
+// redirects included, must finish within the timeout, and the body must not
+// be larger than the maximum size, compressed or not.
+const request = (method, requestUrl, headers, body, redirects, callback) => {
+    let finished = false;
+    let current = null;
+    const finish = (data, responseHeaders, statusCode, finalUrl) => {
+        if (finished) {
+            return;
+        }
+        finished = true;
+        clearTimeout(timer);
+        if (current) {
+            current.destroy();
+        }
+        callback(data, responseHeaders, statusCode, finalUrl);
+    };
+    const fail = () => finish(null, {}, undefined, undefined);
+    const timer = setTimeout(fail, TIMEOUT);
+
+    const send = (target, redirectsLeft) => {
+        const options = {
+            method: method,
+            headers: Object.assign({ 'Accept-Encoding': 'gzip, deflate' }, headers)
+        };
+        if (body !== null) {
+            options.headers['Content-Length'] = Buffer.byteLength(body);
+        }
+
+        let req;
+        try {
+            req = (target.protocol === 'https:' ? https : http).request(target, options);
+        }
+        catch (e) {
+            return fail();
+        }
+        current = req;
+        req.on('error', fail);
+        req.on('response', response => {
+            const status = response.statusCode;
+            const location = response.headers.location;
+            // A redirect that would turn a POST into a GET is not followed:
+            // only 307 and 308 keep the method
+            const follows = method === 'GET' ? [301, 302, 303, 307, 308] : [307, 308];
+            if (follows.indexOf(status) !== -1 && typeof location === 'string') {
+                response.resume();
+                const next = parseUrl(location, target);
+                if (!next || redirectsLeft <= 0) {
+                    return fail();
+                }
+                req.destroy();
+                return send(next, redirectsLeft - 1);
+            }
+
+            let stream = response;
+            const encoding = String(response.headers['content-encoding'] || 'identity').toLowerCase();
+            if (encoding === 'gzip' || encoding === 'x-gzip') {
+                stream = response.pipe(zlib.createGunzip());
+            }
+            else if (encoding === 'deflate') {
+                stream = response.pipe(zlib.createInflate());
+            }
+            else if (encoding !== 'identity') {
+                return fail();
+            }
+
+            const chunks = [];
+            let size = 0;
+            response.on('error', fail);
+            response.on('aborted', fail);
+            stream.on('error', fail);
+            stream.on('data', chunk => {
+                size += chunk.length;
+                if (size > MAX_RESPONSE_SIZE) {
+                    return fail();
+                }
+                chunks.push(chunk);
+            });
+            stream.on('end', () => finish(Buffer.concat(chunks).toString('utf8'), response.headers, status, target.toString()));
+        });
+        req.end(body === null ? undefined : body);
+    };
+
+    const target = typeof requestUrl === 'string' ? parseUrl(requestUrl) : null;
+    if (!target) {
+        return fail();
+    }
+    send(target, redirects);
+};
+
+const redirectLimit = (redirects) => typeof redirects === 'number' && redirects >= 0 ? Math.min(redirects, MAX_REDIRECTS) : MAX_REDIRECTS;
+
+const encode = (params) => {
+    const encoded = new URLSearchParams();
+    for (const key of Object.keys(params || {})) {
+        if (params[key] !== undefined && params[key] !== null) {
+            encoded.append(key, params[key]);
+        }
+    }
+    return encoded;
 };
 
 exports.get = (getUrl, params, callback, redirects) => {
-    request({
-        method: 'GET',
-        url: getUrl,
-        maxRedirects: redirects || 5,
-        params: params || undefined,
-        headers: {
-            'Accept': 'application/xrds+xml,text/html,text/plain,*/*;q=0.9'
-        }
-    }, callback);
+    let target = getUrl;
+    const parsed = params && typeof getUrl === 'string' ? parseUrl(getUrl) : null;
+    if (parsed) {
+        encode(params).forEach((value, key) => parsed.searchParams.append(key, value));
+        target = parsed.toString();
+    }
+    request('GET', target, {
+        'Accept': 'application/xrds+xml,text/html,text/plain,*/*;q=0.9'
+    }, null, redirectLimit(redirects), callback);
 };
 
 exports.post = (postUrl, data, callback, redirects) => {
-    const body = new URLSearchParams();
-    for (const key of Object.keys(data || {})) {
-        if (data[key] !== undefined && data[key] !== null) {
-            body.append(key, data[key]);
-        }
-    }
-    request({
-        method: 'POST',
-        url: postUrl,
-        maxRedirects: redirects || 5,
-        data: body.toString(),
-        headers: {
-            'Content-Type': 'application/x-www-form-urlencoded'
-        }
-    }, callback);
+    request('POST', postUrl, {
+        'Content-Type': 'application/x-www-form-urlencoded'
+    }, encode(data).toString(), redirectLimit(redirects), callback);
 };

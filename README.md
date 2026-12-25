@@ -103,7 +103,7 @@ This library comes with built-in support for the following OpenID extensions:
  - The Attribute Exchange (AX) 1.0 extension is implemented as `openid.AttributeExchange`.
  - The OAuth 1.0 extension is implemented as `openid.OAuthHybrid`.
  - The User Interface 1.0 extension is implemented as `openid.UserInterface`.
- - The Provider Authentication Policy Extension 1.0 (PAPE) is implemented as `openid.pape`.
+ - The Provider Authentication Policy Extension 1.0 (PAPE) is implemented as `openid.PAPE`.
 
 ## Storing association state
 
@@ -111,17 +111,17 @@ To provide a way to save/load association state, you need to mix-in two function
 the `openid` module:
 
  - `saveAssociation(provider, type, handle, secret, expiry_time_in_seconds, callback)` is called when a new association is established during authentication. The callback should be called with any error as its first argument (or `null` if no error occured).
- - `loadAssociation(handle, callback)` is used to retrieve the association identified by `handle` when verification happens. The callback should be called with any error as its first argument (and `null` as the second argument), or an object with the keys `provider`, `type`, `secret` if the association was loaded successfully.
+ - `loadAssociation(handle, callback)` is used to retrieve the association identified by `handle`. It is called when verification happens, and also during authentication, to check that a handle from a provider is not already in use for another provider. Call `callback(null, association)` with an object with the keys `provider`, `type`, `secret` if there is an association with the handle, `callback(null, null)` if there is none, and `callback(error)` if loading failed.
 
-The `openid` module includes default implementations for these functions using a simple object to store the associations in-memory.
+The `openid` module includes default implementations for these functions, which keep the 1000 most recent associations in memory, each for at most 30 days.
 
-If you replace these, you can also replace `removeAssociation(handle)`, which is called to remove an association and returns `true` when it succeeds. The default `saveAssociation` removes the association when it expires; your own implementation needs to handle expiry itself, using `expiry_time_in_seconds`.
+If you replace these, you can also replace `removeAssociation(handle)`, which is called to remove an association and returns `true` when it succeeds. The default store forgets an association when it expires; your own implementation needs to handle expiry itself, using `expiry_time_in_seconds`. The association must be stored with its `provider`: verification refuses an association that was not made with the provider that is discovered for the identifier.
 
 ## Storing nonces
 
-Each OpenID 2.0 assertion carries a nonce, which is saved when the assertion is verified so that the same assertion cannot be used a second time. To store nonces somewhere else than in-memory, mix-in this function in the `openid` module:
+Each assertion carries a nonce, which is saved when the assertion is verified so that the same assertion cannot be used a second time. For OpenID 2.0 the nonce is the provider's; for OpenID 1.x it is one that the library adds to the return URL. To store nonces somewhere else than in-memory, mix-in this function in the `openid` module:
 
- - `saveNonce(nonce, expiry_time_in_seconds, callback)` is called once an assertion has passed all other checks. If the nonce has not been saved before, save it and call `callback(null, true)`. If it has been saved before, the assertion is replayed: call `callback(null, false)`. If saving fails, call `callback(error)`; the assertion is then rejected. The nonce can be forgotten after `expiry_time_in_seconds`. Checking and saving should be one atomic operation in your store.
+ - `saveNonce(nonce, expiry_time_in_seconds, callback)` is called once an assertion has passed all other checks. The `nonce` argument is a key made from the nonce and where it came from; store it as it is. If the nonce has not been saved before, save it and call `callback(null, true)`. If it has been saved before, the assertion is replayed: call `callback(null, false)`. If saving fails, call `callback(error)`; the assertion is then rejected. The nonce can be forgotten after `expiry_time_in_seconds`. Checking and saving should be one atomic operation in your store.
 
 ## Running more than one process
 
@@ -132,7 +132,7 @@ The default stores keep their state in the memory of one process. If your applic
 The verification of a positive assertion (i.e. an authenticated user) can be sped up significantly by avoiding the need for additional provider discoveries when possible. In order to achieve, this speed-up, node-openid needs to cache its discovered providers. You can mix-in two functions to override the default cache, which is an in-memory cache utilizing a simple object store:
   
   - `saveDiscoveredInformation(key, provider, callback)` is used when saving a discovered provider.  The following behavior is required:
-    - The `key` parameter should be used as a key for storing the provider - it will be used as the lookup key when loading the provider. (The key is the claimed identifier.)
+    - The `key` parameter should be used as a key for storing the provider - it will be used as the lookup key when loading the provider. (The key is the claimed identifier, and the provider object has it as `claimedIdentifier`. Verification only uses a stored provider whose `claimedIdentifier` is the key that it was loaded with.)
     - When saving fails for some reason, `callback(error)` is called with `error` being an error object specifying what failed.
     - When saving succeeds, `callback(null)` is called.
 
@@ -147,12 +147,38 @@ The default cache keeps at most 1000 providers, each for at most an hour. A prov
 
 An OpenID 1.0/1.1 response says neither which claimed identifier it is for, nor does it have a nonce. When authenticating with an OpenID 1.x provider, the library therefore adds two query parameters of its own to the return URL, `openid1_claimed_id` and `openid1_nonce`, which the provider signs along with the rest of the return URL. They come back in the request to your verification URL and need no handling on your part. A login with an OpenID 1.x provider must be completed within an hour.
 
-## Proxy Support
-`node-openid` makes HTTP and HTTPS requests during authentication. You can have these
-requests go through a proxy server, by using the following environment variables:
+## Discovery
 
- - HTTP_PROXY_HOST and HTTP_PROXY_PORT control how http:// requests are sent
- - HTTPS_PROXY_HOST and HTTPS_PROXY_PORT control how https:// requests are sent
+The library makes HTTP requests to find the OpenID provider of an identifier, both when authenticating and when verifying. The identifier comes from the user, so these requests go where the user says:
+
+ - The identifier itself is fetched, following up to 5 redirects. The claimed identifier is the URL that it leads to. A document may point to an XRDS document elsewhere, which is fetched too, as is `/.well-known/host-meta` on the host of the identifier if nothing else is found.
+ - Only `http://` and `https://` URLs are requested. Each request must finish within 30 seconds and its response may be at most 1 MB.
+ - In an HTML page only `<link>` and `<meta>` elements in the head are used.
+ - At most 5 providers of an identifier are used.
+ - XRI identifiers (`=example`, `@example`) are not supported: the service that resolved them no longer exists.
+
+If your application must not reach certain hosts (such as hosts on an internal network), check the identifier before passing it to the library, and be aware that redirects and discovery documents can name other hosts than the one in the identifier.
+
+## Dependencies
+
+The library has no dependencies. It uses the HTTP client, the URL parser and the cryptography that come with Node.js, and reads discovery documents with a small parser of its own.
+
+## Proxy Support
+
+Requests are made with the HTTP client of Node.js, which uses a proxy server if Node.js is told to: with Node.js 24 or later, set `NODE_USE_ENV_PROXY=1` together with `HTTP_PROXY` and `HTTPS_PROXY`. Earlier versions of this library used an HTTP client that read `HTTP_PROXY` and `HTTPS_PROXY` by itself.
+
+## Upgrading
+
+Versions 2.0.20 to 2.0.24 fixed a number of ways to sign in as someone else, and are stricter than earlier versions about what they accept. What an application may notice:
+
+ - Extension values (Simple Registration, Attribute Exchange and so on) are only reported if the provider signed them.
+ - With OpenID 1.x in stateless mode and an identifier that delegates, `claimedIdentifier` in the result is the identifier that was claimed. Up to 2.0.21 it was the delegate.
+ - For an identifier that redirects, `claimedIdentifier` is the URL that it redirects to, as the specification requires. Up to 2.0.23 it was the URL before the redirect.
+ - For an OpenID 2.0 identifier without a local identifier, the provider must name the claimed identifier as `openid.identity`.
+ - OpenID links in the body of an HTML page are no longer used, only those in its head.
+ - An OpenID 1.x login that was started with 2.0.23 or earlier cannot be completed with 2.0.24, and the other way around. Upgrade all instances together.
+ - Custom stores: discovered information is saved under the claimed identifier only, `loadAssociation` is also called during authentication, and `saveNonce` is also called for OpenID 1.x.
+ - Proxy settings: see above.
 
 ## License
 

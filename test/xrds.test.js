@@ -23,6 +23,7 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  */
 
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
 const xrds = require('../lib/xrds');
 
 test('XRDS sample is parsed', () => {

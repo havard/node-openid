@@ -1,3 +1,4 @@
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
 const crypto = require('crypto');
 const http = require('http');
 const openid = require('../openid');
@@ -6,7 +7,7 @@ const returnTo = 'http://rp.example/verify';
 const victim = 'http://legit.example/victim';
 const attacker = 'http://evil.example/attacker';
 const legitProvider = { endpoint: 'http://legit.example/server', version: 'http://openid.net/signon/1.1', claimedIdentifier: victim };
-const evilProvider = { endpoint: 'http://evil.example/server', version: 'http://specs.openid.net/auth/2.0/signon' };
+const evilProvider = { endpoint: 'http://evil.example/server', version: 'http://specs.openid.net/auth/2.0/signon', claimedIdentifier: attacker };
 const secret = crypto.randomBytes(32).toString('base64');
 const required = ['op_endpoint', 'claimed_id', 'identity', 'return_to', 'response_nonce', 'assoc_handle'];
 
@@ -41,6 +42,9 @@ const verify = (params, stateless, extensions) => new Promise(resolve =>
   openid.verifyAssertion(returnTo + '?' + new URLSearchParams(params).toString(), returnTo,
     (error, result) => resolve({ error, result }), stateless, extensions));
 
+const returnToFor = (claimedIdentifier) => returnTo + '?openid1_claimed_id=' + encodeURIComponent(claimedIdentifier) +
+  '&openid1_nonce=' + new Date().toISOString().replace(/\.\d+Z$/, 'Z') + 'binding' + (counter++);
+
 const rejected = ({ error, result }) => {
   expect(result && result.authenticated).toBeFalsy();
   return error.message;
@@ -65,7 +69,7 @@ test.each(['http://openid.net/signon/1.1', 'http://openid.net/signon/1.0', 'h', 
 
 test('Stateless verification asks the discovered provider, not the endpoint in the response', async () => {
   let asked = false;
-  const server = http.createServer((req, res) => { asked = true; res.end('is_valid:true\n'); });
+  const server = http.createServer((req, res) => { asked = true; res.setHeader('connection', 'close'); res.end('is_valid:true\n'); });
   await save(done => server.listen(0, '127.0.0.1', done));
   const params = response({
     'openid.ns': 'http://openid.net/signon/1.1',
@@ -112,11 +116,13 @@ describe('Two identifiers at one OpenID 1.1 endpoint', () => {
   const version = 'http://openid.net/signon/1.1';
   const sharedSecret = crypto.randomBytes(32).toString('base64');
 
-  const assertionFor = (identity, handle) => {
+  // The return URL of an OpenID 1.x request says which identifier the login
+  // was started for, and has a nonce
+  const assertionFor = (identity, handle, startedFor) => {
     const params = {
       'openid.mode': 'id_res',
       'openid.identity': identity,
-      'openid.return_to': returnTo,
+      'openid.return_to': returnToFor(startedFor || identity),
       'openid.assoc_handle': handle,
       'openid.signed': 'mode,identity,return_to,assoc_handle'
     };
@@ -146,12 +152,39 @@ describe('Two identifiers at one OpenID 1.1 endpoint', () => {
     expect(result).toEqual({ authenticated: true, claimedIdentifier: alice });
   });
 
-  test('Assertion for another identity than the discovered one is rejected', async () => {
-    const provider = { endpoint: endpoint, version: version, claimedIdentifier: 'http://shared.example/carol' };
-    await save(done => openid.saveDiscoveredInformation('http://shared.example/carol-local', provider, done));
-    await save(done => openid.saveAssociation(provider, 'sha256', 'carol-handle', sharedSecret, 3600, done));
-    expect(rejected(await verify(assertionFor('http://shared.example/carol-local', 'carol-handle'))))
+  test('Assertion for another identity than the one the login was started for is rejected', async () => {
+    // Alice signs in at the provider as herself, in a login started for Bob
+    expect(rejected(await verify(assertionFor(alice, 'bob-handle', bob))))
       .toBe('Identity in assertion response does not match discovered identifier');
+    expect(rejected(await verify(assertionFor(alice, 'alice-handle', bob))))
+      .toBe('Identity in assertion response does not match discovered identifier');
+  });
+
+  test('Assertion without the claimed identifier and nonce in the return URL is rejected', async () => {
+    const params = assertionFor(alice, 'alice-handle');
+    params['openid.return_to'] = returnTo;
+    const message = params['openid.signed'].split(',').map(field => field + ':' + params['openid.' + field] + '\n').join('');
+    params['openid.sig'] = crypto.createHmac('sha256', Buffer.from(sharedSecret, 'base64')).update(message, 'utf8').digest('base64');
+    expect(rejected(await verify(params))).toBe('Invalid or replayed nonce');
+  });
+
+  test('Association of another provider cannot sign for an identifier', async () => {
+    const other = { endpoint: 'http://other.example/server', version: version, claimedIdentifier: 'http://other.example/mallory' };
+    await save(done => openid.saveAssociation(other, 'sha256', 'other-handle', sharedSecret, 3600, done));
+    expect(rejected(await verify(assertionFor(alice, 'other-handle'))))
+      .toBe('Association handle does not match the discovered provider');
+  });
+
+  test('Information stored under an identifier that is about another identifier is not used', async () => {
+    // As stores written by versions up to 2.0.23 can have: an entry keyed by
+    // a local identifier, for another claimed identifier
+    const carol = 'http://127.0.0.1:1/carol';
+    const provider = { endpoint: endpoint, version: version, claimedIdentifier: 'http://shared.example/dave' };
+    await save(done => openid.saveDiscoveredInformation(carol, provider, done));
+    await save(done => openid.saveAssociation(provider, 'sha256', 'dave-handle', sharedSecret, 3600, done));
+    // Nothing is discovered for carol (the address refuses connections)
+    expect(rejected(await verify(assertionFor(carol, 'dave-handle'))))
+      .toBe('No OpenID provider was discovered for the asserted claimed identifier');
   });
 });
 
@@ -160,22 +193,23 @@ test('Stateless OpenID 1.x verification reports the claimed identifier, not the 
   // own provider that is spelled like the victim's identifier
   const server = http.createServer((req, res) => { res.setHeader('connection', 'close'); res.end('is_valid:true\n'); });
   await save(done => server.listen(0, '127.0.0.1', done));
+  const delegating = 'http://evil.example/delegating';
   const provider = {
     endpoint: 'http://127.0.0.1:' + server.address().port + '/',
     version: 'http://openid.net/signon/1.1',
-    claimedIdentifier: attacker,
+    claimedIdentifier: delegating,
     localIdentifier: 'http://other.example/victim'
   };
-  await save(done => openid.saveDiscoveredInformation(provider.localIdentifier, provider, done));
+  await save(done => openid.saveDiscoveredInformation(delegating, provider, done));
   const { result } = await verify({
     'openid.mode': 'id_res',
     'openid.identity': provider.localIdentifier,
-    'openid.return_to': returnTo,
+    'openid.return_to': returnToFor(delegating),
     'openid.assoc_handle': 'x',
     'openid.signed': 'mode,identity,return_to,assoc_handle',
     'openid.sig': 'AAAA'
   }, true);
-  expect(result).toEqual({ authenticated: true, claimedIdentifier: attacker });
+  expect(result).toEqual({ authenticated: true, claimedIdentifier: delegating });
   await save(done => server.close(done));
 });
 
@@ -192,8 +226,9 @@ test('Extension values cannot replace the authentication result', async () => {
     'openid.pape.__proto__': 'x'
   };
   const signed = required.concat(Object.keys(extra).map(key => key.replace('openid.', '')));
-  const { result } = await verify(sign(response(extra), signed), false,
+  const { error, result } = await verify(sign(response(extra), signed), false,
     [new openid.AttributeExchange({ 'http://axschema.org/contact/email': 'required' }), new openid.PAPE({})]);
+  expect(error).toBeFalsy();
   expect(result.authenticated).toBe(true);
   expect(result.claimedIdentifier).toBe(attacker);
   expect(result.email).toBe('attacker@evil.example');

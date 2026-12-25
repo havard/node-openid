@@ -23,8 +23,8 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  */
 
-const openid = require('../openid');
-jest.useFakeTimers();
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('../helpers');
+const openid = require('../../openid');
 
 test('Identifier without OpenID providers', () => {
   openid.authenticate('example.com', 'http://example.com/verify', null, false, false,

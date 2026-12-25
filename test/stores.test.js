@@ -1,3 +1,4 @@
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
 const crypto = require('crypto');
 const openid = require('../openid');
 
@@ -5,7 +6,7 @@ const endpoint = 'http://op.example/server';
 const returnTo = 'http://rp.example/verify';
 const identifier = 'http://op.example/user';
 const secret = crypto.randomBytes(32).toString('base64');
-const provider = { endpoint: endpoint, version: 'http://specs.openid.net/auth/2.0/signon' };
+const provider = { endpoint: endpoint, version: 'http://specs.openid.net/auth/2.0/signon', claimedIdentifier: identifier };
 const signed = ['op_endpoint', 'claimed_id', 'identity', 'return_to', 'response_nonce', 'assoc_handle'];
 
 const defaultSaveNonce = openid.saveNonce;
@@ -118,7 +119,9 @@ test('Assertion cannot be replayed by removing openid.ns', async () => {
   replay.searchParams.delete('openid.ns');
   const { error, result } = await verify(replay.toString());
   expect(result && result.authenticated).toBeFalsy();
-  expect(error.message).toBe('No valid providers were discovered for the asserted claimed identifier');
+  // Without openid.ns it is an OpenID 1.x response, which needs the nonce that
+  // authentication puts in the return URL
+  expect(error.message).toBe('Invalid or replayed nonce');
 });
 
 test('Assertion cannot be replayed by moving a signed field into the nonce', async () => {

@@ -1,3 +1,4 @@
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
 const crypto = require('crypto');
 const openid = require('../openid');
 
@@ -11,7 +12,7 @@ const provider = { endpoint: endpoint, version: 'http://specs.openid.net/auth/2.
 openid.loadAssociation = (handle, callback) =>
   callback(null, handle === 'handle' ? { provider: provider, type: 'sha256', secret: secret } : null);
 openid.loadDiscoveredInformation = (key, callback) =>
-  callback(null, key === attacker || key === victim ? provider : null);
+  callback(null, key === attacker || key === victim ? Object.assign({ claimedIdentifier: key }, provider) : null);
 
 let counter = 0;
 const assertion = (signed, overrides) => {

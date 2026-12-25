@@ -23,20 +23,21 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  */
 
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
 const openid = require('../openid');
 
-test('Wrong URL in assertion is rejected using functions', () => {
+test('Wrong URL in assertion is rejected using functions', done => {
   openid.verifyAssertion(
     'http://fu',
     'http://example.com/verify',
     (error, result) => {
-      expect(result).toBeFalsy();
-      expect(error.message).toBe('Invalid return URL');
+      expect(result && result.authenticated).toBeFalsy();
+      expect(error.message).toBe('Response is not an authentication response');
+      done();
     });
 });
 
-
-test('Wrong URL in assertion is rejected using RelyingParty API', () => {
+test('Wrong URL in assertion is rejected using RelyingParty API', done => {
   const rp = new openid.RelyingParty(
     'http://example.com/verify',
     null,
@@ -44,8 +45,52 @@ test('Wrong URL in assertion is rejected using RelyingParty API', () => {
     false,
     null);
 
-  rp.verifyAssertion('http://fu', (error, result) => {
+  rp.verifyAssertion('http://fu?openid.mode=id_res', (error, result) => {
     expect(result).toBeFalsy();
     expect(error.message).toBe('Invalid return URL');
+    done();
   });
+});
+
+test.each([[null], [undefined], [5], [{}], [{ method: 'PUT' }], [{ method: 'GET' }], [{ method: 'POST' }], [{ method: 'POST', headers: { 'content-type': 'text/plain' } }]])(
+  'Something that is not a request (%p) gives an error', (request, done) => {
+    openid.verifyAssertion(request, 'http://example.com/verify', (error, result) => {
+      expect(result).toBeFalsy();
+      expect(error.message).toBeTruthy();
+      done();
+    });
+  });
+
+const post = () => {
+  const { PassThrough } = require('stream');
+  const request = new PassThrough();
+  request.method = 'POST';
+  request.headers = { 'content-type': 'application/x-www-form-urlencoded' };
+  return request;
+};
+
+test('POST request that is cut off before its end gives an error, once', done => {
+  const request = post();
+  let calls = 0;
+  openid.verifyAssertion(request, 'http://example.com/verify', (error) => {
+    calls++;
+    expect(error.message).toBe('Invalid POST response from OpenID provider');
+  });
+  request.write('openid.mode=id_res&openid.re');
+  request.destroy();
+  setTimeout(() => { expect(calls).toBe(1); done(); }, 50);
+});
+
+test('POST request with a body that is too large gives an error, once', done => {
+  const request = post();
+  request.resume();
+  let calls = 0;
+  openid.verifyAssertion(request, 'http://example.com/verify', (error) => {
+    calls++;
+    expect(error.message).toBe('Invalid POST response from OpenID provider');
+  });
+  request.write('openid.mode=id_res&x=' + 'a'.repeat(40000));
+  request.write('a'.repeat(40000));
+  request.end();
+  setTimeout(() => { expect(calls).toBe(1); done(); }, 50);
 });

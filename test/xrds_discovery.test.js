@@ -23,11 +23,11 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  */
 
-test('XRDS providers are parsed', () => {
-    ;
-    jest.mock('../http');
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
+test('XRDS providers are parsed', done => {
+    // openid.js takes its HTTP functions from this module when it is loaded
     const http = require('../http');
-    http.get.mockImplementation((url, params, callback, redirects) => {
+    http.get = ((url, params, callback, redirects) => {
         return callback(
             '<?xml version="1.0" encoding="UTF-8"?>' +
             '<xrds:XRDS xmlns:xrds="xri://$xrds" xmlns="xri://$xrd*($v*2.0)"' +
@@ -56,5 +56,7 @@ test('XRDS providers are parsed', () => {
         expect(providers[0].version).toBe('http://specs.openid.net/auth/2.0');
         expect(providers[0].endpoint).toBe('https://www.example.com/endpoint/');
         expect(providers[0].localIdentifier).toBe('https://user.example.com/');
+        expect(providers[0].claimedIdentifier).toBe('https://example.com/');
+        done();
     });
 });

@@ -23,15 +23,41 @@
  * OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN
  */
 
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
 const openid = require('../openid');
 
-test('Cancelled verification does not authenticate', () => {
+test('Cancelled verification does not authenticate', done => {
+    // As a provider sends it: a cancel response has no return URL
     openid.verifyAssertion(
-        'http://host/?openid.mode=cancel' +
+        'http://example.com/verify?openid.mode=cancel' +
         '&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0',
         'http://example.com/verify',
         (error, result) => {
-            expect(error).toBeTruthy();
-            expect(result).toBeFalsy();
+            expect(error.message).toBe('Authentication cancelled');
+            expect(result && result.authenticated).toBeFalsy();
+            done();
+        });
+});
+
+test('Response that says that interaction is needed does not authenticate', done => {
+    openid.verifyAssertion(
+        'http://example.com/verify?openid.mode=setup_needed' +
+        '&openid.ns=http%3A%2F%2Fspecs.openid.net%2Fauth%2F2.0',
+        'http://example.com/verify',
+        (error, result) => {
+            expect(error.message).toBe('Authentication requires interaction with the user');
+            expect(result && result.authenticated).toBeFalsy();
+            done();
+        });
+});
+
+test('Error response does not authenticate', done => {
+    openid.verifyAssertion(
+        'http://example.com/verify?openid.mode=error&openid.error=Out+of+order',
+        'http://example.com/verify',
+        (error, result) => {
+            expect(error.message).toBe('Out of order');
+            expect(result && result.authenticated).toBeFalsy();
+            done();
         });
 });

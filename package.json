@@ -30,22 +30,11 @@
   },
   "main": "./openid.js",
   "scripts": {
-    "test": "jest"
+    "test": "node --test test/*.test.js",
+    "test:live": "node --test test/live/*.test.js"
   },
   "engines": {
     "node": ">= 12"
-  },
-  "devDependencies": {
-    "axios-cookiejar-support": "^5.0.5",
-    "jest": "^29.7.0",
-    "tough-cookie": "^5.1.2"
-  },
-  "dependencies": {
-    "axios": "^1.6.0",
-    "sax": "^1.8.1"
-  },
-  "allowScripts": {
-    "fsevents@2.3.3": true
   },
   "files": [
     "openid.js",

@@ -1,3 +1,4 @@
+const { test, describe, expect, beforeAll, afterAll, beforeEach, afterEach } = require('./helpers');
 const http = require('http');
 const openid = require('../openid');
 const xrds = require('../lib/xrds');
@@ -113,6 +114,29 @@ describe('Discovery', () => {
     expect(await discover(document)).toBeFalsy();
   });
 
+  test.each([
+    ['after a script with an upper-case end tag', '<HTML><HEAD><SCRIPT>var a = "<p>";</SCRIPT><LINK REL="openid2.provider" HREF="http://op.example/server"></HEAD></HTML>'],
+    ['after a script whose end tag has a space', page('<script>var a = 1;</script ><link rel="openid2.provider" href="http://op.example/server">')],
+    ['in a page without html and head elements', '<!DOCTYPE html><title>Me</title><link rel="openid2.provider" href="http://op.example/server"><p>Hello'],
+    ['after a meta element that closes itself', '<meta charset="utf-8" /><link rel="openid2.provider" href="http://op.example/server">'],
+    ['after a noscript element in the head', page('<noscript><img src="http://tracker.example/pixel"></noscript><link rel="openid2.provider" href="http://op.example/server">')],
+    ['with unquoted attributes and line breaks', page('<link\n  rel=openid2.provider\n  href=http://op.example/server\n>')]
+  ])('A provider link %s is found', async (where, document) => {
+    const providers = await discover(document);
+    expect(providers[0].endpoint).toBe('http://op.example/server');
+  });
+
+  test.each([
+    ['after a script that is closed in the body', '<html><head><script>var a = 1;</SCRIPT></head><body><script>x</script>' + link + '</body></html>'],
+    ['after a no-break space', '<html><head>\u00a0' + link + '</head></html>'],
+    ['after a no-break space written as an entity', '<html><head>&nbsp;' + link + '</head></html>'],
+    ['in a tag that starts with a space', page('< link rel="openid2.provider" href="http://evil.example/server">')],
+    ['inside a noscript element', page('<noscript>' + link + '</noscript>')],
+    ['after the head was closed', '<html><head></head>' + link + '</html>']
+  ])('A provider link %s is not used', async (where, document) => {
+    expect(await discover(document)).toBeFalsy();
+  });
+
   test('Markup in a style sheet does not end the head', async () => {
     const providers = await discover(page('<style>@property --x { syntax: "<length-percentage>"; }</style>' +
       '<link rel="openid2.provider" href="http://op.example/server">'));
@@ -124,8 +148,8 @@ describe('Discovery', () => {
     expect(providers && providers.length).toBeFalsy();
   });
 
-  // The most time-consuming input found for the parser, of the largest size
-  // that a response may have. Only the start of a document is parsed.
+  // The most time-consuming inputs found for parsers, of the largest size
+  // that a response may have
   test.each([
     ['<', 'text/html'], ['&#', 'text/html'], ['&', 'application/xrds+xml'], ['</', 'application/xrds+xml'],
     ['<Service>', 'application/xrds+xml'], ['<!--', 'text/html'], ['<a b="', 'application/xrds+xml'],
@@ -134,6 +158,6 @@ describe('Discovery', () => {
     const document = unit.repeat(Math.floor(1000000 / unit.length));
     const start = Date.now();
     await discover(document, contentType);
-    expect(Date.now() - start).toBeLessThan(3000);
+    expect(Date.now() - start).toBeLessThan(1000);
   });
 });
