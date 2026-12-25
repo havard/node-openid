@@ -118,6 +118,18 @@ the `openid` module:
 
 The `openid` module includes default implementations for these functions using a simple object to store the associations in-memory.
 
+If you replace these, you can also replace `removeAssociation(handle)`, which is called to remove an association and returns `true` when it succeeds. The default `saveAssociation` removes the association when it expires; your own implementation needs to handle expiry itself, using `expiry_time_in_seconds`.
+
+## Storing nonces
+
+Each OpenID 2.0 assertion carries a nonce, which is saved when the assertion is verified so that the same assertion cannot be used a second time. To store nonces somewhere else than in-memory, mix-in this function in the `openid` module:
+
+ - `saveNonce(nonce, expiry_time_in_seconds, callback)` is called once an assertion has passed all other checks. If the nonce has not been saved before, save it and call `callback(null, true)`. If it has been saved before, the assertion is replayed: call `callback(null, false)`. If saving fails, call `callback(error)`; the assertion is then rejected. The nonce can be forgotten after `expiry_time_in_seconds`. Checking and saving should be one atomic operation in your store.
+
+## Running more than one process
+
+The default stores keep their state in the memory of one process. If your application runs as several processes or instances, replace them with stores that all instances share: otherwise an association made by one instance is unknown to the others, and an assertion that one instance has verified can be replayed against another.
+
 ## Caching discovered information
 
 The verification of a positive assertion (i.e. an authenticated user) can be sped up significantly by avoiding the need for additional provider discoveries when possible. In order to achieve, this speed-up, node-openid needs to cache its discovered providers. You can mix-in two functions to override the default cache, which is an in-memory cache utilizing a simple object store:

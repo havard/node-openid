@@ -38,6 +38,7 @@ var Buffer = require('buffer').Buffer,
 var _associations = {};
 var _discoveries = {};
 var _nonces = {};
+var _noncesPruned = 0;
 
 var AX_MAX_VALUES_COUNT = 1000;
 
@@ -139,11 +140,30 @@ var _xor = function (a, b) {
   return r;
 }
 
+// The longest delay setTimeout accepts; longer delays fire immediately
+var MAX_TIMER_DELAY = 2147483647;
+
+var _removeAssociationAt = function (handle, association, expiryTime) {
+  var timer = setTimeout(function () {
+    if (_associations[handle] !== association) {
+      return; // Already removed or replaced
+    }
+    if (Date.now() >= expiryTime) {
+      openid.removeAssociation(handle);
+    }
+    else {
+      _removeAssociationAt(handle, association, expiryTime);
+    }
+  }, Math.max(0, Math.min(expiryTime - Date.now(), MAX_TIMER_DELAY)));
+  if (timer.unref) {
+    timer.unref(); // Do not keep the process alive for this
+  }
+}
+
 openid.saveAssociation = function (provider, type, handle, secret, expiry_time_in_seconds, callback) {
-  setTimeout(function () {
-    openid.removeAssociation(handle);
-  }, expiry_time_in_seconds * 1000);
-  _associations[handle] = { provider: provider, type: type, secret: secret };
+  var association = { provider: provider, type: type, secret: secret };
+  _associations[handle] = association;
+  _removeAssociationAt(handle, association, Date.now() + expiry_time_in_seconds * 1000);
   callback(null); // Custom implementations may report error as first argument
 }
 
@@ -172,6 +192,29 @@ openid.loadDiscoveredInformation = function (key, callback) {
   }
 
   return callback(null, _discoveries[key]);
+}
+
+// Saves a nonce so that the assertion it came with cannot be used again.
+// Calls back with (error, saved), where saved is false if the nonce was
+// already saved, which means that the assertion is replayed. The nonce does
+// not need to be kept for longer than expiry_time_in_seconds.
+openid.saveNonce = function (nonce, expiry_time_in_seconds, callback) {
+  var now = Date.now();
+  if (now - _noncesPruned > 60000) {
+    _noncesPruned = now;
+    for (var key in _nonces) {
+      if (hasOwnProperty(_nonces, key) && _nonces[key] <= now) {
+        delete _nonces[key];
+      }
+    }
+  }
+
+  if (hasOwnProperty(_nonces, nonce) && _nonces[nonce] > now) {
+    return callback(null, false);
+  }
+
+  _nonces[nonce] = now + expiry_time_in_seconds * 1000;
+  return callback(null, true);
 }
 
 var _buildUrl = function (theUrl, params) {
@@ -846,7 +889,18 @@ var _verifyAssertionData = function (params, callback, stateless, extensions, st
   }
 
   _verifyDiscoveredInformation(params, stateless, extensions, strict, function (error, result) {
-    return callback(error, result);
+    if (error || !result || !result.authenticated) {
+      return callback(error, result);
+    }
+
+    // The nonce is only saved once the assertion is known to be genuine, so
+    // that unauthenticated requests cannot fill the nonce store
+    _saveNonce(params, function (error, saved) {
+      if (error || !saved) {
+        return callback({ message: 'Invalid or replayed nonce' });
+      }
+      return callback(null, result);
+    });
   });
 };
 
@@ -874,50 +928,44 @@ var _invalidateAssociationHandleIfRequested = function (params) {
   return true;
 }
 
+var NONCE_MAX_SKEW = 300000; // 5 minutes
+
+var _getNonceTimestamp = function (params) {
+  var nonce = params['openid.response_nonce'];
+  if (typeof nonce !== 'string') {
+    return null;
+  }
+
+  var timestampEnd = nonce.indexOf('Z');
+  if (timestampEnd == -1) {
+    return null;
+  }
+
+  var timestamp = Date.parse(nonce.substring(0, timestampEnd + 1));
+  return isNaN(timestamp) ? null : timestamp;
+}
+
+// Checks that the nonce is well-formed and recent. Whether it is replayed is
+// checked by _saveNonce, after the signature has been verified.
 var _checkNonce = function (params) {
   if (!_isDef(params['openid.ns'])) {
     return true; // OpenID 1.1 has no nonce
   }
-  if (!_isDef(params['openid.response_nonce'])) {
-    return false;
-  }
 
-  var nonce = params['openid.response_nonce'];
-  var timestampEnd = nonce.indexOf('Z');
-  if (timestampEnd == -1) {
-    return false;
-  }
-
-  // Check for valid timestamp in nonce
-  var timestamp = new Date(Date.parse(nonce.substring(0, timestampEnd + 1)));
-  if (Object.prototype.toString.call(timestamp) !== '[object Date]' || isNaN(timestamp)) {
-    return false;
-  }
-
-  // Remove old nonces from our store (nonces that are more skewed than 5 minutes)
-  _removeOldNonces();
-
-  // Check if nonce is skewed by more than 5 minutes
-  if (Math.abs(new Date().getTime() - timestamp.getTime()) > 300000) {
-    return false;
-  }
-
-  // Check if nonce is replayed
-  if (_isDef(_nonces[nonce])) {
-    return false;
-  }
-
-  // Store the nonce
-  _nonces[nonce] = timestamp;
-  return true;
+  var timestamp = _getNonceTimestamp(params);
+  return timestamp !== null && Math.abs(Date.now() - timestamp) <= NONCE_MAX_SKEW;
 }
 
-var _removeOldNonces = function () {
-  for (var nonce in _nonces) {
-    if (hasOwnProperty(_nonces, nonce) && Math.abs(new Date().getTime() - _nonces[nonce].getTime()) > 300000) {
-      delete _nonces[nonce];
-    }
+var _saveNonce = function (params, callback) {
+  if (!_isDef(params['openid.ns'])) {
+    return callback(null, true); // OpenID 1.1 has no nonce
   }
+
+  // Nonces are unique per OP endpoint, and can be forgotten once their
+  // timestamp is too old to be accepted
+  var key = params['openid.op_endpoint'] + ' ' + params['openid.response_nonce'];
+  var expiry = Math.ceil((_getNonceTimestamp(params) + NONCE_MAX_SKEW - Date.now()) / 1000);
+  openid.saveNonce(key, Math.max(expiry, 1), callback);
 }
 
 var _verifyDiscoveredInformation = function (params, stateless, extensions, strict, callback) {
