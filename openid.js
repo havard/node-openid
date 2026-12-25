@@ -289,12 +289,9 @@ var _parseXrds = function (xrdsUrl, xrdsData) {
     var provider = {};
 
     provider.endpoint = service.uri;
-    // Only the XRI resolver that discover() itself asks may say what the
-    // claimed identifier is. Any other XRDS document is under the control of
-    // whoever the identifier belongs to, and could name someone else.
-    if (/^https:\/\/xri\.net\//.test(xrdsUrl)) {
-      provider.claimedIdentifier = service.id;
-    }
+    // The claimed identifier is never taken from the XRDS document, which is
+    // under the control of whoever the identifier belongs to and could name
+    // someone else. discover() sets it to the identifier that was asked for.
     if (service.type == 'http://specs.openid.net/auth/2.0/signon') {
       provider.version = 'http://specs.openid.net/auth/2.0';
       provider.localIdentifier = service.id;

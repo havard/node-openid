@@ -200,9 +200,9 @@ test('Extension values cannot replace the authentication result', async () => {
   expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
 });
 
-test('XRDS from an ordinary URL cannot name another claimed identifier', async () => {
-  // Only XRDS documents from the XRI resolver may say what the claimed
-  // identifier is; this URL merely contains something that looks like it
+test('XRDS document cannot name another claimed identifier', async () => {
+  // The URL contains what used to be taken for the XRI resolver, which was
+  // allowed to say what the claimed identifier is
   const xrdsDocument = '<xrds:XRDS><XRD><Service><Type>http://specs.openid.net/auth/2.0/signon</Type>' +
     '<URI>http://evil.example/server</URI><LocalID>' + victim + '</LocalID></Service></XRD></xrds:XRDS>';
   const server = http.createServer((req, res) => {
