@@ -103,3 +103,55 @@ test('Error from nonce store rejects the assertion', async () => {
   expect(result).toBeFalsy();
   expect(error.message).toBe('Invalid or replayed nonce');
 });
+
+test('Association with an expiry time that is not a number is removed', async () => {
+  await new Promise(resolve => openid.saveAssociation(provider, 'sha256', 'nan', secret, NaN, resolve));
+  await new Promise(resolve => setTimeout(resolve, 100));
+  expect(await load('nan')).toBeFalsy();
+});
+
+test('Assertion cannot be replayed by removing openid.ns', async () => {
+  const url = assertion(newNonce());
+  expect((await verify(url)).result.authenticated).toBe(true);
+
+  const replay = new URL(url);
+  replay.searchParams.delete('openid.ns');
+  const { error, result } = await verify(replay.toString());
+  expect(result && result.authenticated).toBeFalsy();
+  expect(error.message).toBe('No valid providers were discovered for the asserted claimed identifier');
+});
+
+test('Assertion cannot be replayed by moving a signed field into the nonce', async () => {
+  const nonce = newNonce();
+  const params = {
+    'openid.ns': 'http://specs.openid.net/auth/2.0',
+    'openid.mode': 'id_res',
+    'openid.op_endpoint': endpoint,
+    'openid.claimed_id': identifier,
+    'openid.identity': identifier,
+    'openid.return_to': returnTo,
+    'openid.assoc_handle': 'stores-handle',
+    'openid.response_nonce': nonce,
+    'openid.sreg.email': 'user@op.example',
+    'openid.signed': 'op_endpoint,claimed_id,identity,return_to,assoc_handle,response_nonce,sreg.email'
+  };
+  const message = params['openid.signed'].split(',').map(field => field + ':' + params['openid.' + field] + '\n').join('');
+  params['openid.sig'] = crypto.createHmac('sha256', Buffer.from(secret, 'base64')).update(message, 'utf8').digest('base64');
+  const toUrl = (p) => returnTo + '?' + new URLSearchParams(p).toString();
+  expect((await verify(toUrl(params))).result.authenticated).toBe(true);
+
+  // Same signed message, but the nonce is now a different string
+  const replay = Object.assign({}, params, {
+    'openid.response_nonce': nonce + '\nsreg.email:user@op.example',
+    'openid.signed': 'op_endpoint,claimed_id,identity,return_to,assoc_handle,response_nonce'
+  });
+  const { error, result } = await verify(toUrl(replay));
+  expect(result && result.authenticated).toBeFalsy();
+  expect(error.message).toBe('Invalid or replayed nonce');
+});
+
+test('Signed value with a line break is rejected', async () => {
+  const { error, result } = await verify(assertion(newNonce(), { 'openid.signed': signed.join(',') + ',sreg.email', 'openid.sreg.email': 'a\nb' }));
+  expect(result && result.authenticated).toBeFalsy();
+  expect(error.message).toBe('Signature does not cover all fields that are required to be signed');
+});

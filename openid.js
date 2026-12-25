@@ -148,11 +148,12 @@ var _removeAssociationAt = function (handle, association, expiryTime) {
     if (_associations[handle] !== association) {
       return; // Already removed or replaced
     }
-    if (Date.now() >= expiryTime) {
-      openid.removeAssociation(handle);
+    if (Date.now() < expiryTime) {
+      _removeAssociationAt(handle, association, expiryTime);
     }
     else {
-      _removeAssociationAt(handle, association, expiryTime);
+      // Also when the expiry time is not a number
+      openid.removeAssociation(handle);
     }
   }, Math.max(0, Math.min(expiryTime - Date.now(), MAX_TIMER_DELAY)));
   if (timer.unref) {
@@ -932,7 +933,8 @@ var NONCE_MAX_SKEW = 300000; // 5 minutes
 
 var _getNonceTimestamp = function (params) {
   var nonce = params['openid.response_nonce'];
-  if (typeof nonce !== 'string') {
+  // At most 255 printable, non-whitespace ASCII characters
+  if (typeof nonce !== 'string' || !/^[\x21-\x7e]{1,255}$/.test(nonce)) {
     return null;
   }
 
@@ -1022,6 +1024,12 @@ var _verifyAssertionAgainstProviders = function (providers, params, stateless, e
     if (!!params['openid.ns'] && (!provider.version || provider.version.indexOf(params['openid.ns']) !== 0)) {
       continue;
     }
+    // An OpenID 2.0 provider must answer with an OpenID 2.0 assertion. The
+    // version decides which checks apply (such as the nonce), so it is taken
+    // from what was discovered, not from what the assertion leaves out.
+    if (!_isDef(params['openid.ns']) && !!provider.version && provider.version.indexOf('2.0') !== -1) {
+      continue;
+    }
 
     if (!!provider.version && provider.version.indexOf('2.0') !== -1) {
       var endpoint = params['openid.op_endpoint'];
@@ -1087,6 +1095,15 @@ var _requiredFieldsAreSigned = function (params) {
     return false;
   }
   var signed = params['openid.signed'].split(',');
+  // The signed message is a list of "name:value" lines, so a name with a
+  // colon or a line break, or a value with a line break, would let the same
+  // signature cover different fields
+  for (var k = 0; k < signed.length; k++) {
+    var value = params['openid.' + signed[k]];
+    if (/[:\r\n]/.test(signed[k]) || (_isDef(value) && (typeof value !== 'string' || /[\r\n]/.test(value)))) {
+      return false;
+    }
+  }
   var required = _isDef(params['openid.ns'])
     ? ['op_endpoint', 'return_to', 'response_nonce', 'assoc_handle']
     : ['return_to'];
@@ -1114,6 +1131,9 @@ var _checkSignatureUsingAssociation = function (params, callback) {
     }
     if (!association) {
       return callback({ message: 'Invalid association handle' }, { authenticated: false });
+    }
+    if (association.provider.version.indexOf('2.0') !== -1 && !_isDef(params['openid.ns'])) {
+      return callback({ message: 'Association handle is for OpenID 2.0, but the response is not an OpenID 2.0 response' }, { authenticated: false });
     }
     if (association.provider.version.indexOf('2.0') !== -1 && association.provider.endpoint !== params['openid.op_endpoint']) {
       return callback({ message: 'Association handle does not match provided endpoint' }, { authenticated: false });
