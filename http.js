@@ -71,6 +71,8 @@ const request = (method, requestUrl, headers, body, redirects, callback) => {
 
     const send = (target, redirectsLeft) => {
         const options = {
+            // A connection of its own, which is closed afterwards
+            agent: false,
             method: method,
             headers: Object.assign({ 'Accept-Encoding': 'gzip, deflate' }, headers)
         };
@@ -115,19 +117,33 @@ const request = (method, requestUrl, headers, body, redirects, callback) => {
                 return fail();
             }
 
-            const chunks = [];
+            // The body is collected in one buffer that grows as needed: a
+            // body that arrives in very many small pieces would otherwise
+            // take far more memory than its size
+            let body = Buffer.allocUnsafe(16 * 1024);
             let size = 0;
             response.on('error', fail);
             response.on('aborted', fail);
             stream.on('error', fail);
             stream.on('data', chunk => {
-                size += chunk.length;
-                if (size > MAX_RESPONSE_SIZE) {
+                if (size + chunk.length > MAX_RESPONSE_SIZE) {
                     return fail();
                 }
-                chunks.push(chunk);
+                if (size + chunk.length > body.length) {
+                    const larger = Buffer.allocUnsafe(Math.min(Math.max(body.length * 2, size + chunk.length), MAX_RESPONSE_SIZE));
+                    body.copy(larger, 0, 0, size);
+                    body = larger;
+                }
+                chunk.copy(body, size);
+                size += chunk.length;
             });
-            stream.on('end', () => finish(Buffer.concat(chunks).toString('utf8'), response.headers, status, target.toString()));
+            stream.on('end', () => {
+                let text = body.toString('utf8', 0, size);
+                if (text.charCodeAt(0) === 0xfeff) {
+                    text = text.substring(1); // Byte order mark
+                }
+                finish(text, response.headers, status, target.toString());
+            });
         });
         req.end(body === null ? undefined : body);
     };

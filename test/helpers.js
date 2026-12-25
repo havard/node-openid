@@ -17,7 +17,9 @@ const run = (fn, args) => {
     let called = false;
     const done = error => {
       if (called) {
-        return reject(new Error('done() was called more than once'));
+        // The test has already ended, so this can only be reported by
+        // throwing, which the test runner counts as a failure of the file
+        throw new Error('done() was called more than once');
       }
       called = true;
       return error ? reject(error) : resolve();
@@ -26,6 +28,9 @@ const run = (fn, args) => {
       fn(...args, done);
     }
     catch (e) {
+      if (called) {
+        throw e; // After done(): too late to fail the test by rejecting
+      }
       reject(e);
     }
   });
@@ -53,7 +58,9 @@ const plain = value => {
   if (Array.isArray(value)) {
     return value.map(plain);
   }
-  if (value && typeof value === 'object') {
+  // Only plain objects: anything else (a Date, a Map, an Error) is compared
+  // as it is
+  if (value && typeof value === 'object' && [Object.prototype, null].indexOf(Object.getPrototypeOf(value)) !== -1) {
     const result = {};
     for (const key of Object.keys(value)) {
       if (value[key] !== undefined) {
@@ -82,6 +89,10 @@ const expect = actual => {
     const result = {};
     for (const name of Object.keys(matchers)) {
       result[name] = (...expected) => {
+        // A string is needed to say whether it matches, also when negated
+        if (name === 'toMatch' && typeof actual !== 'string') {
+          assert.fail('expect(' + util.inspect(actual) + ').toMatch() needs a string');
+        }
         if (matchers[name](actual, ...expected) === negated) {
           assert.fail('expect(' + util.inspect(actual, { depth: 6 }) + ')' + (negated ? '.not.' : '.') + name + '(' +
             expected.map(value => util.inspect(value, { depth: 6 })).join(', ') + ')');

@@ -130,7 +130,7 @@ describe('The identity that the provider vouches for', () => {
 
   test('is not taken from a provider where the user chooses the identifier', async () => {
     expect(rejected(await verify(response({ 'openid.claimed_id': base + '/op-identifier', 'openid.identity': base + '/op-identifier' }))))
-      .toBe('Claimed identifier in assertion response does not match discovered claimed identifier');
+      .toBe('No valid providers were discovered for the asserted claimed identifier');
   });
 });
 
@@ -369,15 +369,22 @@ describe('Associations', () => {
     }
   });
 
-  test('the default store keeps no more than 1000 associations, and none for longer than 30 days', async () => {
+  test('the default store keeps no more than 10000 associations, and none for longer than 30 days', async () => {
     const save = (handle, lifetime) => new Promise(resolve => openid.saveAssociation({ endpoint: 'x', version: OPENID2 }, 'sha256', handle, 'cw==', lifetime, resolve));
     await save('first', 100);
     await save('forever', 999999999);
-    for (let i = 0; i < 1000; i++) {
+    for (let i = 0; i < 10000; i++) {
       await save('filler' + i, 100);
     }
     expect(await load('first')).toBeFalsy();
-    expect(await load('filler999')).toBeTruthy();
+    expect(await load('filler0')).toBeTruthy();
+    expect(await load('filler9999')).toBeTruthy();
+
+    // Saving one again makes it the newest
+    await save('filler0', 100);
+    await save('another', 100);
+    expect(await load('filler0')).toBeTruthy();
+    expect(await load('filler1')).toBeFalsy();
 
     await save('forever', 999999999);
     const now = Date.now;

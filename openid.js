@@ -47,7 +47,7 @@ var OPENID1_NONCE_PARAM = 'openid1_nonce';
 var DISCOVERY_CACHE_LIFETIME = 60 * 60 * 1000;
 var DISCOVERY_CACHE_SIZE = 1000;
 // How many associations the default store keeps, and the longest it keeps one
-var ASSOCIATION_STORE_SIZE = 1000;
+var ASSOCIATION_STORE_SIZE = 10000;
 var MAX_ASSOCIATION_LIFETIME = 30 * 24 * 60 * 60; // seconds
 var _noncesPruned = 0;
 
@@ -380,31 +380,28 @@ var _parseXrds = function (xrdsData) {
 
 // Elements that can be in the head of an HTML page. The first other element
 // means that the head has ended, whether it was closed or not.
-var HTML_HEAD_ELEMENTS = { html: true, head: true, title: true, meta: true, link: true, base: true, style: true, script: true, noscript: true, template: true };
+var HTML_HEAD_ELEMENTS = { html: true, head: true, title: true, meta: true, link: true, base: true, style: true, script: true, noscript: true };
 
 // Returns the attributes of the meta and link elements in the head of an
 // HTML page. Only the head counts: the body of a page often has content
 // from other people than the owner of the page.
 var _findHeadElements = function (html) {
   var found = { meta: [], link: [] };
-  var inHead = true;
-
+  // Each handler returns false once the head has ended, which stops the
+  // tokenizer: the rest of the page is not read at all
   markup.tokenize(html, {
     open: function (name, attributes) {
-      if (!inHead) {
-        return;
-      }
       if (HTML_HEAD_ELEMENTS[name] !== true) {
-        inHead = false;
+        return false;
       }
-      else if ((name === 'meta' || name === 'link') && found[name].length < 100) {
+      if ((name === 'meta' || name === 'link') && found[name].length < 100) {
         found[name].push(attributes);
       }
     },
 
     close: function (name) {
       if (name === 'head' || name === 'html' || name === 'body') {
-        inHead = false;
+        return false;
       }
     },
 
@@ -412,8 +409,8 @@ var _findHeadElements = function (html) {
     // as raw text straight after their start tag
     text: function (text, raw) {
       // Text other than HTML white space starts the body
-      if (inHead && !raw && /[^ \t\n\f\r]/.test(text)) {
-        inHead = false;
+      if (!raw && /[^ \t\n\f\r]/.test(text)) {
+        return false;
       }
     }
   }, { html: true });
@@ -493,7 +490,7 @@ var _resolveUrl = function (identifier, callback) {
 
     var head = null;
     var fromDocument = function () {
-      return head ? _parseHtml(head) : [];
+      return head ? _parseHtml(head) : _parseXrds(data);
     };
     var orFromDocument = function (providers) {
       callback(providers.length ? providers : fromDocument(), finalUrl);
@@ -512,7 +509,7 @@ var _resolveUrl = function (identifier, callback) {
       return _fetchXrds(xrdsLocation, orFromDocument);
     }
     if (isXrds) {
-      return callback(_parseXrds(data), finalUrl);
+      return callback(fromDocument(), finalUrl);
     }
     var metaUrl = _matchMetaTag(head);
     if (metaUrl != null) {
@@ -579,6 +576,11 @@ openid.discover = function (identifier, strict, callback) {
       claimedIdentifier = claimedIdentifier.substring(0, fragment);
     }
 
+    // A provider where the user chooses the identifier goes before the
+    // others (OpenID Authentication 2.0, section 7.3.2.2)
+    providers = providers.filter(function (provider) { return _opIdentifierProviders.has(provider); })
+      .concat(providers.filter(function (provider) { return !_opIdentifierProviders.has(provider); }));
+
     var seen = Object.create(null);
     var result = [];
     for (var i = 0; i < providers.length && result.length < MAX_PROVIDERS; i++) {
@@ -586,7 +588,7 @@ openid.discover = function (identifier, strict, callback) {
       if (provider.localIdentifier && provider.localIdentifier.length > MAX_URL_LENGTH) {
         continue;
       }
-      var key = provider.version + '\n' + provider.endpoint + '\n' + (provider.localIdentifier || '');
+      var key = _opIdentifierProviders.has(provider) + '\n' + provider.version + '\n' + provider.endpoint + '\n' + (provider.localIdentifier || '');
       if (seen[key]) {
         continue;
       }
@@ -619,7 +621,11 @@ var _createDiffieHellmanKeyExchange = function (algorithm) {
   return dh;
 }
 
-openid.associate = function (provider, callback, strict, algorithm) {
+// Associates with a provider. The last parameter is for internal use: it
+// holds the Diffie-Hellman key pair, which is costly to make, so that the
+// attempts of one authentication can share it.
+openid.associate = function (provider, callback, strict, algorithm, keyExchange) {
+  keyExchange = keyExchange || {};
   if (!provider || typeof provider.version !== 'string' || typeof provider.endpoint !== 'string') {
     return callback({ message: 'Invalid OpenID provider' }, null);
   }
@@ -629,7 +635,7 @@ openid.associate = function (provider, callback, strict, algorithm) {
 
   var dh = null;
   if (algorithm.indexOf('no-encryption') === -1) {
-    dh = _createDiffieHellmanKeyExchange(algorithm);
+    dh = keyExchange.dh = keyExchange.dh || _createDiffieHellmanKeyExchange(algorithm);
     params['openid.dh_modulus'] = _bigIntToBase64(dh.getPrime('binary'));
     params['openid.dh_gen'] = _bigIntToBase64(dh.getGenerator('binary'));
     params['openid.dh_consumer_public'] = _bigIntToBase64(dh.getPublicKey('binary'));
@@ -654,7 +660,7 @@ openid.associate = function (provider, callback, strict, algorithm) {
           return callback({ message: 'Channel is insecure and no encryption method is supported by provider' }, null);
         }
         else {
-          return openid.associate(provider, callback, strict, 'no-encryption-256');
+          return openid.associate(provider, callback, strict, 'no-encryption-256', keyExchange);
         }
       }
       else if (algorithm == 'no-encryption-256') {
@@ -674,11 +680,11 @@ openid.associate = function (provider, callback, strict, algorithm) {
           callback({ message: 'Provider is OpenID 1.0/1.1 and does not support OpenID 1.0/1.1 association.' });
         }*/
         else {
-          return openid.associate(provider, callback, strict, 'no-encryption');
+          return openid.associate(provider, callback, strict, 'no-encryption', keyExchange);
         }
       }
       else if (algorithm == 'DH-SHA256') {
-        return openid.associate(provider, callback, strict, 'DH-SHA1');
+        return openid.associate(provider, callback, strict, 'DH-SHA1', keyExchange);
       }
     }
 
@@ -794,6 +800,7 @@ openid.authenticate = function (identifier, returnUrl, realm, immediate, statele
     }
 
     var providerIndex = -1;
+    var keyExchange = {};
 
     (function chooseProvider(error, authUrl) {
       if (!error && authUrl) {
@@ -834,7 +841,7 @@ openid.authenticate = function (identifier, returnUrl, realm, immediate, statele
             _requestAuthentication(currentProvider, answer.assoc_handle, returnUrl,
               realm, immediate, extensions || {}, chooseProvider);
           }
-        }, strict);
+        }, strict, undefined, keyExchange);
 
       }
     })();
@@ -1211,10 +1218,13 @@ var _verifyAssertionAgainstProviders = function (providers, claimedIdentifier, p
       continue;
     }
 
+    // A provider where the user chooses the identifier (an OP Identifier)
+    // does not speak for any identifier in particular
+    if (!provider.claimedIdentifier) {
+      continue;
+    }
     // The discovered information must be about the claimed identifier. It is
-    // not if the identifier redirects elsewhere, or if the provider is one
-    // where the user chooses the identifier (an OP Identifier), which does
-    // not speak for any identifier in particular.
+    // not if the identifier redirects elsewhere.
     if (!_isSameUrl(provider.claimedIdentifier, claimedIdentifier)) {
       return callback({ message: 'Claimed identifier in assertion response does not match discovered claimed identifier' });
     }
