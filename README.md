@@ -8,6 +8,12 @@ Highlights and features include:
 - Very simple API
 - Simple extension points for association state
 
+## Project status
+
+OpenID 1.1 and 2.0 are legacy protocols that have been superseded by [OpenID Connect](https://openid.net/developers/how-connect-works/), which this library does not implement. Use this library if you need to talk to a provider that still speaks OpenID 1.1 or 2.0; for anything new, use OpenID Connect.
+
+The library is maintained for security fixes and dependency updates. No new features are planned. To report a vulnerability, see the [security policy](SECURITY.md).
+
 ## Download
 
 The library can be [reviewed and retrieved from GitHub](http://github.com/havard/node-openid).
