@@ -26,10 +26,17 @@
 const axios = require('axios').default;
 const stringify = require("qs").stringify;
 
+// Discovery documents and provider responses are small. Bound what we accept
+// from servers that the identifier (and so the user) chooses.
+const TIMEOUT = 30000;
+const MAX_RESPONSE_SIZE = 1024 * 1024;
+
 
 exports.get = (getUrl, params, callback, redirects) => {
     axios.get(getUrl, {
         maxRedirects: redirects || 5,
+        timeout: TIMEOUT,
+        maxContentLength: MAX_RESPONSE_SIZE,
         qs: params,
         headers: {
             'Accept': 'application/xrds+xml,text/html,text/plain,*/*;q=0.9'
@@ -47,6 +54,8 @@ exports.post = function (postUrl, data, callback, redirects) {
         method: "POST",
         url: postUrl,
         maxRedirects: redirects || 5,
+        timeout: TIMEOUT,
+        maxContentLength: MAX_RESPONSE_SIZE,
         data: stringify(data),
         headers: {
             'Content-Type': 'application/x-www-form-urlencoded'

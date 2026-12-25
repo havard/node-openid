@@ -265,33 +265,46 @@ var _parseXrds = function (xrdsUrl, xrdsData) {
   return providers;
 }
 
+// Finds the attribute text of every <name ...> tag in html. Each part of the
+// page is scanned once: the lazy regular expressions used here before took
+// cubic time on pages with many unclosed tags.
+var _findTags = function (html, name) {
+  var tagRegex = new RegExp('<' + name + '(\\s[^<>]*)>', 'ig');
+  var tags = [];
+  var match;
+  while ((match = tagRegex.exec(html))) {
+    tags.push(match[1]);
+  }
+  return tags;
+}
+
 var _matchMetaTag = function (html) {
-  var metaTagMatches = /<meta\s+.*?http-equiv="x-xrds-location"\s+(.*?)>/ig.exec(html);
-  if (!metaTagMatches || metaTagMatches.length < 2) {
-    return null;
+  var tags = _findTags(html, 'meta');
+  for (var i = 0; i < tags.length; i++) {
+    if (!/http-equiv=["']x-xrds-location["']/i.test(tags[i])) {
+      continue;
+    }
+    var contentMatches = /content=["']([^"']*)["']/i.exec(tags[i]);
+    if (contentMatches) {
+      return contentMatches[1];
+    }
   }
 
-  var contentMatches = /content="(.*?)"/ig.exec(metaTagMatches[1]);
-  if (!contentMatches || contentMatches.length < 2) {
-    return null;
-  }
-
-  return contentMatches[1];
+  return null;
 }
 
 var _matchLinkTag = function (html, rel) {
-  var providerLinkMatches = new RegExp('<link\\s+.*?rel=["\'][^"\']*?' + rel + '[^"\']*?["\'].*?>', 'ig').exec(html);
-
-  if (!providerLinkMatches || providerLinkMatches.length < 1) {
-    return null;
+  var tags = _findTags(html, 'link');
+  for (var i = 0; i < tags.length; i++) {
+    var relMatches = /rel=["']([^"']*)["']/i.exec(tags[i]);
+    if (!relMatches || relMatches[1].toLowerCase().indexOf(rel) === -1) {
+      continue;
+    }
+    var href = /href=["']([^"']*)["']/i.exec(tags[i]);
+    return href ? href[1] : null;
   }
 
-  var href = /href=["'](.*?)["']/ig.exec(providerLinkMatches[0]);
-
-  if (!href || href.length < 2) {
-    return null;
-  }
-  return href[1];
+  return null;
 }
 
 var _parseHtml = function (htmlUrl, html, callback, hops) {
