@@ -21,9 +21,9 @@
   "version": "2.0.20",
   "repository": {
     "type": "git",
-    "url": "http://github.com/havard/node-openid.git"
+    "url": "git+https://github.com/havard/node-openid.git"
   },
-  "bugs": "http://github.com/havard/node-openid/issues",
+  "bugs": "https://github.com/havard/node-openid/issues",
   "license": "MIT",
   "directories": {
     "lib": "./lib"
@@ -33,7 +33,7 @@
     "test": "jest"
   },
   "engines": {
-    "node": ">= 0.6.0"
+    "node": ">= 12"
   },
   "devDependencies": {
     "axios-cookiejar-support": "^5.0.5",
@@ -46,5 +46,10 @@
   },
   "allowScripts": {
     "fsevents@2.3.3": true
-  }
+  },
+  "files": [
+    "openid.js",
+    "http.js",
+    "lib/"
+  ]
 }
