@@ -154,3 +154,67 @@ describe('Two identifiers at one OpenID 1.1 endpoint', () => {
       .toBe('Identity in assertion response does not match discovered identifier');
   });
 });
+
+test('Stateless OpenID 1.x verification reports the claimed identifier, not the delegate', async () => {
+  // The attacker's own identifier delegates to a "local identifier" at their
+  // own provider that is spelled like the victim's identifier
+  const server = http.createServer((req, res) => { res.setHeader('connection', 'close'); res.end('is_valid:true\n'); });
+  await save(done => server.listen(0, '127.0.0.1', done));
+  const provider = {
+    endpoint: 'http://127.0.0.1:' + server.address().port + '/',
+    version: 'http://openid.net/signon/1.1',
+    claimedIdentifier: attacker,
+    localIdentifier: 'http://other.example/victim'
+  };
+  await save(done => openid.saveDiscoveredInformation(provider.localIdentifier, provider, done));
+  const { result } = await verify({
+    'openid.mode': 'id_res',
+    'openid.identity': provider.localIdentifier,
+    'openid.return_to': returnTo,
+    'openid.assoc_handle': 'x',
+    'openid.signed': 'mode,identity,return_to,assoc_handle',
+    'openid.sig': 'AAAA'
+  }, true);
+  expect(result).toEqual({ authenticated: true, claimedIdentifier: attacker });
+  await save(done => server.close(done));
+});
+
+test('Extension values cannot replace the authentication result', async () => {
+  const extra = {
+    'openid.ns.ax': 'http://openid.net/srv/ax/1.0',
+    'openid.ax.type.claimedIdentifier': 'authenticated',
+    'openid.ax.value.claimedIdentifier': victim,
+    'openid.ax.type.email': 'http://axschema.org/contact/email',
+    'openid.ax.value.email': 'attacker@evil.example',
+    'openid.ns.pape': 'http://specs.openid.net/extensions/pape/1.0',
+    'openid.pape.claimedIdentifier': victim,
+    'openid.pape.authenticated': 'yes',
+    'openid.pape.__proto__': 'x'
+  };
+  const signed = required.concat(Object.keys(extra).map(key => key.replace('openid.', '')));
+  const { result } = await verify(sign(response(extra), signed), false,
+    [new openid.AttributeExchange({ 'http://axschema.org/contact/email': 'required' }), new openid.PAPE({})]);
+  expect(result.authenticated).toBe(true);
+  expect(result.claimedIdentifier).toBe(attacker);
+  expect(result.email).toBe('attacker@evil.example');
+  expect(Object.getPrototypeOf(result)).toBe(Object.prototype);
+});
+
+test('XRDS from an ordinary URL cannot name another claimed identifier', async () => {
+  // Only XRDS documents from the XRI resolver may say what the claimed
+  // identifier is; this URL merely contains something that looks like it
+  const xrdsDocument = '<xrds:XRDS><XRD><Service><Type>http://specs.openid.net/auth/2.0/signon</Type>' +
+    '<URI>http://evil.example/server</URI><LocalID>' + victim + '</LocalID></Service></XRD></xrds:XRDS>';
+  const server = http.createServer((req, res) => {
+    res.setHeader('connection', 'close');
+    res.setHeader('content-type', 'application/xrds+xml');
+    res.end(xrdsDocument);
+  });
+  await save(done => server.listen(0, '127.0.0.1', done));
+  const identifier = 'http://127.0.0.1:' + server.address().port + '/id?http://xri.example/';
+  const providers = await new Promise(resolve => openid.discover(identifier, false, (error, providers) => resolve(providers)));
+  await save(done => server.close(done));
+  expect(providers.length).toBe(1);
+  expect(providers[0].endpoint).toBe('http://evil.example/server');
+  expect(providers[0].claimedIdentifier).toBe(identifier);
+});

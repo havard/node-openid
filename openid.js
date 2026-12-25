@@ -289,7 +289,10 @@ var _parseXrds = function (xrdsUrl, xrdsData) {
     var provider = {};
 
     provider.endpoint = service.uri;
-    if (/https?:\/\/xri./.test(xrdsUrl)) {
+    // Only the XRI resolver that discover() itself asks may say what the
+    // claimed identifier is. Any other XRDS document is under the control of
+    // whoever the identifier belongs to, and could name someone else.
+    if (/^https:\/\/xri\.net\//.test(xrdsUrl)) {
       provider.claimedIdentifier = service.id;
     }
     if (service.type == 'http://specs.openid.net/auth/2.0/signon') {
@@ -1084,7 +1087,15 @@ var _verifyAssertionAgainstProviders = function (providers, params, stateless, e
             continue;
           }
           var instance = extensions[ext];
-          instance.fillResult(signedParams, result);
+          // What an extension fills in comes from the provider, so it must
+          // not replace the result of the authentication itself
+          var filled = {};
+          instance.fillResult(signedParams, filled);
+          for (var key in filled) {
+            if (hasOwnProperty(filled, key) && key !== 'authenticated' && key !== 'claimedIdentifier' && key !== '__proto__') {
+              result[key] = filled[key];
+            }
+          }
         }
       }
 
@@ -1225,7 +1236,7 @@ var _checkSignatureUsingProvider = function (params, provider, callback) {
     else {
       data = _decodePostData(data);
       if (data['is_valid'] == 'true') {
-        return callback(null, { authenticated: true, claimedIdentifier: _isOpenId2Provider(provider) ? params['openid.claimed_id'] : params['openid.identity'] });
+        return callback(null, { authenticated: true, claimedIdentifier: _isOpenId2Provider(provider) ? params['openid.claimed_id'] : provider.claimedIdentifier });
       }
       else {
         return callback({ message: 'Invalid signature' }, { authenticated: false });
