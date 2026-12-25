@@ -1,0 +1,28 @@
+name: Publish
+
+# Publishes to npm when a version tag (vX.Y.Z) is pushed. Authentication uses
+# npm trusted publishing (OIDC), so there is no npm token to store or rotate.
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+  id-token: write
+
+jobs:
+  publish:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+      # Trusted publishing needs npm 11.5.1 or later
+      - run: npm install -g npm@latest
+      - name: Check that the tag matches package.json
+        run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
+      - run: npm ci --ignore-scripts
+      - run: npx jest --testPathIgnorePatterns integration_tests
+      - run: npm publish
