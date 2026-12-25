@@ -104,3 +104,53 @@ test.each(['constructor', '__proto__'])('Claimed identifier "%s" is not found in
     done();
   });
 });
+
+describe('Two identifiers at one OpenID 1.1 endpoint', () => {
+  const endpoint = 'http://shared.example/server';
+  const alice = 'http://shared.example/alice';
+  const bob = 'http://shared.example/bob';
+  const version = 'http://openid.net/signon/1.1';
+  const sharedSecret = crypto.randomBytes(32).toString('base64');
+
+  const assertionFor = (identity, handle) => {
+    const params = {
+      'openid.mode': 'id_res',
+      'openid.identity': identity,
+      'openid.return_to': returnTo,
+      'openid.assoc_handle': handle,
+      'openid.signed': 'mode,identity,return_to,assoc_handle'
+    };
+    const message = params['openid.signed'].split(',').map(field => field + ':' + params['openid.' + field] + '\n').join('');
+    params['openid.sig'] = crypto.createHmac('sha256', Buffer.from(sharedSecret, 'base64')).update(message, 'utf8').digest('base64');
+    return params;
+  };
+
+  beforeAll(async () => {
+    // A login was started for each identifier, so each has an association
+    for (const [identifier, handle] of [[alice, 'alice-handle'], [bob, 'bob-handle']]) {
+      const provider = { endpoint: endpoint, version: version, claimedIdentifier: identifier };
+      await save(done => openid.saveDiscoveredInformation(identifier, provider, done));
+      await save(done => openid.saveAssociation(provider, 'sha256', handle, sharedSecret, 3600, done));
+    }
+  });
+
+  test('Assertion for an identifier is accepted for that identifier', async () => {
+    const { result } = await verify(assertionFor(alice, 'alice-handle'));
+    expect(result).toEqual({ authenticated: true, claimedIdentifier: alice });
+  });
+
+  test('Assertion made with the association of another login is for the asserted identifier', async () => {
+    // Alice signs in at the provider, but has it use the association that
+    // was made when a login for Bob was started
+    const { result } = await verify(assertionFor(alice, 'bob-handle'));
+    expect(result).toEqual({ authenticated: true, claimedIdentifier: alice });
+  });
+
+  test('Assertion for another identity than the discovered one is rejected', async () => {
+    const provider = { endpoint: endpoint, version: version, claimedIdentifier: 'http://shared.example/carol' };
+    await save(done => openid.saveDiscoveredInformation('http://shared.example/carol-local', provider, done));
+    await save(done => openid.saveAssociation(provider, 'sha256', 'carol-handle', sharedSecret, 3600, done));
+    expect(rejected(await verify(assertionFor('http://shared.example/carol-local', 'carol-handle'))))
+      .toBe('Identity in assertion response does not match discovered identifier');
+  });
+});

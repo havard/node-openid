@@ -1064,6 +1064,14 @@ var _verifyAssertionAgainstProviders = function (providers, params, stateless, e
       return callback({ message: 'Identity in assertion response does not match discovered local identifier' });
     }
 
+    // An OpenID 1.x response only says who the user is through openid.identity,
+    // so it must be the identity that was asked for: the local identifier, or
+    // else the claimed identifier, of the discovered provider
+    if (!_isOpenId2Provider(provider) && !provider.localIdentifier &&
+      (!provider.claimedIdentifier || provider.claimedIdentifier != params['openid.identity'])) {
+      return callback({ message: 'Identity in assertion response does not match discovered identifier' });
+    }
+
     return _checkSignature(params, provider, stateless, function (error, result) {
       if (error) {
         return callback(error);
@@ -1190,7 +1198,7 @@ var _checkSignatureUsingAssociation = function (params, provider, callback) {
     var ourSignature = hmac.digest('base64');
 
     if (ourSignature == params['openid.sig']) {
-      callback(null, { authenticated: true, claimedIdentifier: _isOpenId2Provider(provider) ? params['openid.claimed_id'] : association.provider.claimedIdentifier });
+      callback(null, { authenticated: true, claimedIdentifier: _isOpenId2Provider(provider) ? params['openid.claimed_id'] : provider.claimedIdentifier });
     }
     else {
       callback({ message: 'Invalid signature' }, { authenticated: false });
