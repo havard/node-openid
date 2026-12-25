@@ -1019,12 +1019,41 @@ var _checkSignature = function (params, provider, stateless, callback) {
     return callback({ message: 'No signature in response' }, { authenticated: false });
   }
 
+  if (!_requiredFieldsAreSigned(params)) {
+    return callback({ message: 'Signature does not cover all fields that are required to be signed' }, { authenticated: false });
+  }
+
   if (stateless) {
     _checkSignatureUsingProvider(params, provider, callback);
   }
   else {
     _checkSignatureUsingAssociation(params, callback);
   }
+}
+
+// OpenID Authentication 2.0, sections 10.1 and 11.4: the signature must cover
+// op_endpoint, return_to, response_nonce and assoc_handle, plus claimed_id and
+// identity when they are present. For OpenID 1.x, identity and return_to.
+var _requiredFieldsAreSigned = function (params) {
+  if (typeof params['openid.signed'] !== 'string') {
+    return false;
+  }
+  var signed = params['openid.signed'].split(',');
+  var required = _isDef(params['openid.ns'])
+    ? ['op_endpoint', 'return_to', 'response_nonce', 'assoc_handle']
+    : ['return_to'];
+  var whenPresent = ['claimed_id', 'identity'];
+  for (var i = 0; i < whenPresent.length; i++) {
+    if (_isDef(params['openid.' + whenPresent[i]])) {
+      required.push(whenPresent[i]);
+    }
+  }
+  for (var j = 0; j < required.length; j++) {
+    if (signed.indexOf(required[j]) === -1) {
+      return false;
+    }
+  }
+  return true;
 }
 
 var _checkSignatureUsingAssociation = function (params, callback) {
