@@ -22,4 +22,10 @@ jobs:
           node-version: ${{ matrix.node-version }}
           cache: npm
       - run: npm ci --ignore-scripts
-      - run: npm test
+      - name: Tests
+        run: npx jest --testPathIgnorePatterns integration_tests
+      # These talk to live third-party OpenID providers, which do not always
+      # answer GitHub's runners, so they report but do not fail the build.
+      - name: Integration tests against live providers
+        run: npx jest integration_tests
+        continue-on-error: true
