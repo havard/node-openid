@@ -6,7 +6,7 @@ const endpoint = 'http://op.example/server';
 const returnTo = 'http://rp.example/verify';
 const identifier = 'http://op.example/user';
 const secret = crypto.randomBytes(32).toString('base64');
-const provider = { endpoint: endpoint, version: 'http://specs.openid.net/auth/2.0/signon', claimedIdentifier: identifier };
+const provider = { endpoint: endpoint, version: 'http://specs.openid.net/auth/2.0/signon', claimedIdentifier: identifier, discovery: 2 };
 const signed = ['op_endpoint', 'claimed_id', 'identity', 'return_to', 'response_nonce', 'assoc_handle'];
 
 const defaultSaveNonce = openid.saveNonce;
@@ -157,4 +157,22 @@ test('Signed value with a line break is rejected', async () => {
   const { error, result } = await verify(assertion(newNonce(), { 'openid.signed': signed.join(',') + ',sreg.email', 'openid.sreg.email': 'a\nb' }));
   expect(result && result.authenticated).toBeFalsy();
   expect(error.message).toBe('Signature does not cover all fields that are required to be signed');
+});
+
+test('Default nonce store refuses a nonce when it is full, and accepts again when nonces have expired', async () => {
+  const save = (nonce, expiry) => new Promise(resolve => openid.saveNonce(nonce, expiry, (error, saved) => resolve({ error, saved })));
+  for (let i = 0; i < 100000; i++) {
+    await save('filler ' + i, 300);
+  }
+  expect((await save('one too many', 300)).error.message).toBe('Nonce store is full');
+  expect((await save('filler 5', 300)).saved).toBe(false);
+
+  const now = Date.now;
+  Date.now = () => now() + 301 * 1000;
+  try {
+    expect((await save('after expiry', 300)).saved).toBe(true);
+  }
+  finally {
+    Date.now = now;
+  }
 });

@@ -36,12 +36,14 @@ var Buffer = require('buffer').Buffer,
 // Without a prototype, so that keys such as "constructor" are not found
 var _associations = new Map();
 var _discoveries = new Map();
-var _nonces = Object.create(null);
+var _nonces = new Map();
 
 var OPENID_2_NS = 'http://specs.openid.net/auth/2.0';
 var OPENID_1_NS = ['http://openid.net/signon/1.1', 'http://openid.net/signon/1.0'];
 var OPENID1_CLAIMED_ID_PARAM = 'openid1_claimed_id';
 var OPENID1_NONCE_PARAM = 'openid1_nonce';
+// Marks discovered information as made by the discovery rules of this version
+var DISCOVERY_RULES = 2;
 
 // How long the default store keeps discovered information, and how much
 var DISCOVERY_CACHE_LIFETIME = 60 * 60 * 1000;
@@ -49,6 +51,8 @@ var DISCOVERY_CACHE_SIZE = 1000;
 // How many associations the default store keeps, and the longest it keeps one
 var ASSOCIATION_STORE_SIZE = 10000;
 var MAX_ASSOCIATION_LIFETIME = 30 * 24 * 60 * 60; // seconds
+// How many nonces the default store keeps. Each is kept for minutes.
+var NONCE_STORE_SIZE = 100000;
 var _noncesPruned = 0;
 
 var AX_MAX_VALUES_COUNT = 1000;
@@ -216,20 +220,25 @@ openid.loadDiscoveredInformation = function (key, callback) {
 // not need to be kept for longer than expiry_time_in_seconds.
 openid.saveNonce = function (nonce, expiry_time_in_seconds, callback) {
   var now = Date.now();
-  if (now - _noncesPruned > 60000) {
+  if (now - _noncesPruned > 60000 || _nonces.size >= NONCE_STORE_SIZE) {
     _noncesPruned = now;
-    for (var key in _nonces) {
-      if (hasOwnProperty(_nonces, key) && _nonces[key] <= now) {
-        delete _nonces[key];
+    _nonces.forEach(function (expires, key) {
+      if (expires <= now) {
+        _nonces.delete(key);
       }
-    }
+    });
   }
 
-  if (hasOwnProperty(_nonces, nonce) && _nonces[nonce] > now) {
+  if (_nonces.get(nonce) > now) {
     return callback(null, false);
   }
+  // A nonce that cannot be remembered cannot be accepted: forgetting others
+  // to make room would let those be used again
+  if (_nonces.size >= NONCE_STORE_SIZE) {
+    return callback({ message: 'Nonce store is full' });
+  }
 
-  _nonces[nonce] = now + expiry_time_in_seconds * 1000;
+  _nonces.set(nonce, now + expiry_time_in_seconds * 1000);
   return callback(null, true);
 }
 
@@ -333,6 +342,13 @@ var _isSameUrl = function (first, second) {
   first = _parseUrl(first);
   second = _parseUrl(second);
   return !!first && !!second && first.toString() === second.toString();
+}
+
+// Whether a URL is written the way the URL parser writes it, but for the
+// slash of an empty path
+var _isNormalUrl = function (value) {
+  var parsed = _parseUrl(value);
+  return !!parsed && (parsed.toString() === value || parsed.toString() === value + '/');
 }
 
 // Providers that were discovered through an OP Identifier element
@@ -596,6 +612,7 @@ openid.discover = function (identifier, strict, callback) {
       if (!_opIdentifierProviders.has(provider)) {
         provider.claimedIdentifier = claimedIdentifier;
       }
+      provider.discovery = DISCOVERY_RULES;
       result.push(provider);
     }
     callback(null, result.length ? result : null);
@@ -943,6 +960,9 @@ openid.verifyAssertion = function (requestOrUrl, originalReturnUrl, callback, st
     if (requestOrUrl.method.toUpperCase() == 'POST') {
       if (String((requestOrUrl.headers || {})['content-type'] || '').toLowerCase().indexOf('application/x-www-form-urlencoded') === 0) {
         // POST response received
+        if (requestOrUrl.readableEnded === true || requestOrUrl.destroyed === true) {
+          return callback({ message: 'The body of the POST request has already been read' });
+        }
         var data = '';
         var ended = false;
         var end = function (valid) {
@@ -1032,6 +1052,19 @@ var _verifyReturnUrl = function (params, originalReturnUrl) {
   var receivedQuery = _parseQuery(receivedReturnUrl.search);
   var originalQuery = _parseQuery(originalReturnUrl.search);
   if (!receivedQuery || !originalQuery) {
+    return false;
+  }
+  // Every name and value, also of names that occur more than once
+  var pairs = function (parsed) {
+    var list = [];
+    parsed.searchParams.forEach(function (value, key) {
+      if (key !== OPENID1_CLAIMED_ID_PARAM && key !== OPENID1_NONCE_PARAM) {
+        list.push(JSON.stringify([key, value]));
+      }
+    });
+    return list.sort().join('\n');
+  };
+  if (pairs(receivedReturnUrl) !== pairs(originalReturnUrl)) {
     return false;
   }
   for (var param in receivedQuery) {
@@ -1188,10 +1221,7 @@ var _verifyDiscoveredInformation = function (params, stateless, extensions, stri
     // What is stored under an identifier is only used if it is about that
     // identifier. Stores may have entries from earlier versions, which also
     // saved under the local identifier.
-    if (provider && _isSameUrl(provider.claimedIdentifier, claimedIdentifier)) {
-      return _verifyAssertionAgainstProviders([provider], claimedIdentifier, params, stateless, extensions, callback);
-    }
-
+    var discover = function () {
     openid.discover(claimedIdentifier, strict, function (error, providers) {
       if (error) {
         return callback(error);
@@ -1202,10 +1232,16 @@ var _verifyDiscoveredInformation = function (params, stateless, extensions, stri
 
       _verifyAssertionAgainstProviders(providers, claimedIdentifier, params, stateless, extensions, callback);
     });
+    };
+
+    if (provider && provider.discovery === DISCOVERY_RULES && _isSameUrl(provider.claimedIdentifier, claimedIdentifier)) {
+      return _verifyAssertionAgainstProviders([provider], claimedIdentifier, params, stateless, extensions, callback, discover);
+    }
+    discover();
   });
 }
 
-var _verifyAssertionAgainstProviders = function (providers, claimedIdentifier, params, stateless, extensions, callback) {
+var _verifyAssertionAgainstProviders = function (providers, claimedIdentifier, params, stateless, extensions, callback, noMatch) {
   for (var i = 0; i < providers.length; ++i) {
     var provider = providers[i];
     // The provider that was discovered for the identifier decides which
@@ -1240,7 +1276,8 @@ var _verifyAssertionAgainstProviders = function (providers, claimedIdentifier, p
       }
     }
     else if (typeof identity !== 'string' ||
-      (identity !== provider.claimedIdentifier && !_isSameUrl(_getCanonicalClaimedIdentifier(identity), claimedIdentifier))) {
+      (identity !== provider.claimedIdentifier && _getCanonicalClaimedIdentifier(identity) !== claimedIdentifier &&
+        !(_isNormalUrl(_getCanonicalClaimedIdentifier(identity)) && _isSameUrl(_getCanonicalClaimedIdentifier(identity), claimedIdentifier)))) {
       return callback({ message: 'Identity in assertion response does not match discovered identifier' });
     }
 
@@ -1277,6 +1314,9 @@ var _verifyAssertionAgainstProviders = function (providers, claimedIdentifier, p
     });
   }
 
+  if (noMatch) {
+    return noMatch();
+  }
   callback({ message: 'No valid providers were discovered for the asserted claimed identifier' });
 }
 
@@ -1420,7 +1460,12 @@ var _checkSignatureUsingProvider = function (params, provider, callback) {
     'openid.mode': 'check_authentication'
   };
   for (var key in params) {
-    if (hasOwnProperty(params, key) && key != 'openid.mode') {
+    // Only the fields of the response are sent, and none that could add a
+    // line to an answer that echoes it
+    if (hasOwnProperty(params, key) && key != 'openid.mode' && key.indexOf('openid.') === 0) {
+      if (/[\r\n]/.test(key) || /[\r\n]/.test(params[key])) {
+        return callback({ message: 'Invalid assertion response' }, { authenticated: false });
+      }
       requestParams[key] = params[key];
     }
   }
@@ -1431,6 +1476,10 @@ var _checkSignatureUsingProvider = function (params, provider, callback) {
       return callback({ message: 'Invalid assertion response from provider' }, { authenticated: false });
     }
     else {
+      // The answer must say whether the signature is valid exactly once
+      if (data.split('\n').filter(function (line) { return line.indexOf('is_valid:') === 0; }).length !== 1) {
+        return callback({ message: 'Invalid assertion response from provider' }, { authenticated: false });
+      }
       data = _decodePostData(data);
       if (typeof data['invalidate_handle'] === 'string' && data['invalidate_handle']) {
         _invalidateAssociation(data['invalidate_handle'], provider);

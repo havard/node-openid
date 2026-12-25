@@ -141,7 +141,7 @@ The verification of a positive assertion (i.e. an authenticated user) can be spe
       - When loading fails for some reason, `callback(error, null)` is called with `error` being an error string specifying why loading failed.
       - When loading succeeds, `callback(null, provider)` is called with the exact provider object that was previously stored using `saveDiscoveredInformation`.
 
-The default cache keeps at most 1000 providers, each for at most an hour. A provider that is no longer in the cache is discovered again when an assertion for its identifier is verified.
+The default cache keeps at most 1000 providers, each for at most an hour. A store of your own should also forget entries after a while: the provider of an identifier can change. Entries that were stored by version 2.0.23 or earlier are not used. A provider that is no longer in the cache is discovered again when an assertion for its identifier is verified.
 
 ## OpenID 1.x and the return URL
 

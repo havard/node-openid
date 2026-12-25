@@ -94,3 +94,16 @@ test('POST request with a body that is too large gives an error, once', done => 
   request.end();
   setTimeout(() => { expect(calls).toBe(1); done(); }, 50);
 });
+
+test('POST request whose body has already been read gives an error', done => {
+  const request = post();
+  request.resume();
+  request.end('openid.mode=id_res');
+  request.on('end', () => setImmediate(() => {
+    openid.verifyAssertion(request, 'http://example.com/verify', (error, result) => {
+      expect(result).toBeFalsy();
+      expect(error.message).toBe('The body of the POST request has already been read');
+      done();
+    });
+  }));
+});

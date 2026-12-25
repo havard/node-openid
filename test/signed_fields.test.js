@@ -12,7 +12,7 @@ const provider = { endpoint: endpoint, version: 'http://specs.openid.net/auth/2.
 openid.loadAssociation = (handle, callback) =>
   callback(null, handle === 'handle' ? { provider: provider, type: 'sha256', secret: secret } : null);
 openid.loadDiscoveredInformation = (key, callback) =>
-  callback(null, key === attacker || key === victim ? Object.assign({ claimedIdentifier: key }, provider) : null);
+  callback(null, key === attacker || key === victim ? Object.assign({ claimedIdentifier: key, discovery: 2 }, provider) : null);
 
 let counter = 0;
 const assertion = (signed, overrides) => {

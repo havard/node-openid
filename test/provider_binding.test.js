@@ -6,8 +6,8 @@ const openid = require('../openid');
 const returnTo = 'http://rp.example/verify';
 const victim = 'http://legit.example/victim';
 const attacker = 'http://evil.example/attacker';
-const legitProvider = { endpoint: 'http://legit.example/server', version: 'http://openid.net/signon/1.1', claimedIdentifier: victim };
-const evilProvider = { endpoint: 'http://evil.example/server', version: 'http://specs.openid.net/auth/2.0/signon', claimedIdentifier: attacker };
+const legitProvider = { endpoint: 'http://legit.example/server', version: 'http://openid.net/signon/1.1', claimedIdentifier: victim, discovery: 2 };
+const evilProvider = { endpoint: 'http://evil.example/server', version: 'http://specs.openid.net/auth/2.0/signon', claimedIdentifier: attacker, discovery: 2 };
 const secret = crypto.randomBytes(32).toString('base64');
 const required = ['op_endpoint', 'claimed_id', 'identity', 'return_to', 'response_nonce', 'assoc_handle'];
 
@@ -134,7 +134,7 @@ describe('Two identifiers at one OpenID 1.1 endpoint', () => {
   beforeAll(async () => {
     // A login was started for each identifier, so each has an association
     for (const [identifier, handle] of [[alice, 'alice-handle'], [bob, 'bob-handle']]) {
-      const provider = { endpoint: endpoint, version: version, claimedIdentifier: identifier };
+      const provider = { endpoint: endpoint, version: version, claimedIdentifier: identifier, discovery: 2 };
       await save(done => openid.saveDiscoveredInformation(identifier, provider, done));
       await save(done => openid.saveAssociation(provider, 'sha256', handle, sharedSecret, 3600, done));
     }
@@ -169,7 +169,7 @@ describe('Two identifiers at one OpenID 1.1 endpoint', () => {
   });
 
   test('Association of another provider cannot sign for an identifier', async () => {
-    const other = { endpoint: 'http://other.example/server', version: version, claimedIdentifier: 'http://other.example/mallory' };
+    const other = { endpoint: 'http://other.example/server', version: version, claimedIdentifier: 'http://other.example/mallory', discovery: 2 };
     await save(done => openid.saveAssociation(other, 'sha256', 'other-handle', sharedSecret, 3600, done));
     expect(rejected(await verify(assertionFor(alice, 'other-handle'))))
       .toBe('Association handle does not match the discovered provider');
@@ -179,7 +179,7 @@ describe('Two identifiers at one OpenID 1.1 endpoint', () => {
     // As stores written by versions up to 2.0.23 can have: an entry keyed by
     // a local identifier, for another claimed identifier
     const carol = 'http://127.0.0.1:1/carol';
-    const provider = { endpoint: endpoint, version: version, claimedIdentifier: 'http://shared.example/dave' };
+    const provider = { endpoint: endpoint, version: version, claimedIdentifier: 'http://shared.example/dave', discovery: 2 };
     await save(done => openid.saveDiscoveredInformation(carol, provider, done));
     await save(done => openid.saveAssociation(provider, 'sha256', 'dave-handle', sharedSecret, 3600, done));
     // Nothing is discovered for carol (the address refuses connections)
@@ -197,7 +197,7 @@ test('Stateless OpenID 1.x verification reports the claimed identifier, not the 
   const provider = {
     endpoint: 'http://127.0.0.1:' + server.address().port + '/',
     version: 'http://openid.net/signon/1.1',
-    claimedIdentifier: delegating,
+    claimedIdentifier: delegating, discovery: 2,
     localIdentifier: 'http://other.example/victim'
   };
   await save(done => openid.saveDiscoveredInformation(delegating, provider, done));

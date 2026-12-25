@@ -176,9 +176,88 @@ describe('Responses', () => {
       .toBe('Invalid return URL');
   });
 
+  test.each([
+    ['a parameter twice where this one has it once', 'http://rp.example/verify?tenant=a&tenant=b', 'http://rp.example/verify?tenant=a'],
+    ['a parameter once where this one has it twice', 'http://rp.example/verify?tenant=a', 'http://rp.example/verify?tenant=a&tenant=b'],
+    ['another second value for a parameter', 'http://rp.example/verify?tenant=a&tenant=b', 'http://rp.example/verify?tenant=a&tenant=c']
+  ])('for a return URL with %s are rejected', async (what, responseReturnTo, ownReturnTo) => {
+    expect(rejected(await verify(response(Object.assign(alice(), { 'openid.return_to': responseReturnTo })), false, null, ownReturnTo)))
+      .toBe('Invalid return URL');
+  });
+
+  test.each([['/bob/../alice'], ['/bob/%2e%2e/alice'], ['/al\tice'], ['/alice ']])(
+    'that vouch for an identity that is only the claimed identifier after normalisation (%p) are rejected', async (path) => {
+      expect(rejected(await verify(response({ 'openid.claimed_id': base + '/alice', 'openid.identity': base + path }))))
+        .toBe('Identity in assertion response does not match discovered identifier');
+    });
+
   test('for the return URL with its own parameters are accepted', async () => {
     const own = 'http://rp.example/verify?tenant=a&x=1';
     const { result } = await verify(response(Object.assign(alice(), { 'openid.return_to': 'http://rp.example/verify?x=1&tenant=a' })), false, null, own);
+    expect(result && result.authenticated).toBe(true);
+  });
+});
+
+describe('Verification with the provider', () => {
+  const alice = () => ({ 'openid.claimed_id': base + '/alice', 'openid.identity': base + '/alice' });
+  // A provider that says no, and repeats what it was sent as the specification
+  // tells it to
+  const echoing = () => {
+    routes['/op'] = (req, res, url, params) => res.end('is_valid:false\ninvalidate_handle:' + params.get('openid.invalidate_handle') + '\n');
+  };
+  const restore = () => { routes['/op'] = (req, res) => res.end('is_valid:true\n'); };
+
+  test('a value in the response cannot add a line to the answer of the provider', async () => {
+    echoing();
+    try {
+      for (const stateless of [false, true]) {
+        const params = response(alice());
+        params['openid.sig'] = 'AAAA';
+        params['openid.invalidate_handle'] = 'x\nis_valid:true';
+        expect(rejected(await verify(params, stateless))).toBe('Invalid assertion response');
+      }
+      expect(posts.length).toBe(0);
+    }
+    finally {
+      restore();
+    }
+  });
+
+  test('an answer that says more than once whether the signature is valid is not used', async () => {
+    routes['/op'] = (req, res) => res.end('is_valid:false\nis_valid:true\n');
+    try {
+      expect(rejected(await verify(response(alice()), true))).toBe('Invalid assertion response from provider');
+    }
+    finally {
+      restore();
+    }
+  });
+
+  test('only the fields of the response are sent to the provider', async () => {
+    const params = response(alice());
+    params['other'] = 'x';
+    await verify(params, true);
+    expect(Array.from(posts[0].params.keys()).every(key => key.indexOf('openid.') === 0)).toBe(true);
+    expect(posts[0].params.get('openid.mode')).toBe('check_authentication');
+  });
+});
+
+describe('Stored discovery information', () => {
+  const save = (key, provider) => new Promise(resolve => openid.saveDiscoveredInformation(key, provider, resolve));
+
+  test('from before this version is not used: the identifier is discovered again', async () => {
+    // As 2.0.23 could have stored it: a provider that the page does not name
+    await save(base + '/bob', { endpoint: base + '/evil-op', version: OPENID2 + '/signon', claimedIdentifier: base + '/bob', localIdentifier: null });
+    expect(rejected(await verify(response({ 'openid.claimed_id': base + '/bob', 'openid.identity': base + '/bob', 'openid.op_endpoint': base + '/evil-op' }), true)))
+      .toBe('No valid providers were discovered for the asserted claimed identifier');
+    const { result } = await verify(response({ 'openid.claimed_id': base + '/bob', 'openid.identity': base + '/bob' }));
+    expect(result && result.authenticated).toBe(true);
+  });
+
+  test('that does not match the response does not stand in the way of another provider of the identifier', async () => {
+    // Someone started a login for the identifier with another provider of it
+    await save(base + '/alice', { endpoint: base + '/other-op', version: OPENID2, claimedIdentifier: base + '/alice', discovery: 2 });
+    const { result } = await verify(response({ 'openid.claimed_id': base + '/alice', 'openid.identity': base + '/alice' }));
     expect(result && result.authenticated).toBe(true);
   });
 });

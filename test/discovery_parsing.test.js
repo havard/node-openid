@@ -86,7 +86,8 @@ describe('Discovery', () => {
       version: 'http://specs.openid.net/auth/2.0/signon',
       endpoint: 'http://op.example/server?a=1&b=2',
       claimedIdentifier: 'http://127.0.0.1:' + server.address().port + '/id',
-      localIdentifier: 'http://op.example/me'
+      localIdentifier: 'http://op.example/me',
+      discovery: 2
     }]);
   });
 
