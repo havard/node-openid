@@ -263,7 +263,10 @@ openid.loadDiscoveredInformation = function (key, callback) {
 // Whoever runs a provider can make it sign any number of assertions, and so
 // fill the store. The last part of the store is therefore reserved for
 // providers that have few nonces in it: a host that fills the rest stops its
-// own users from signing in, and not those of other hosts.
+// own users from signing in, and limits other hosts to their part of the
+// reserve, where before it stopped them too. Many hosts together can still
+// fill the reserve. A lower limit per host would make it cheaper for a user
+// of a provider that many share to lock out its other users.
 openid.saveNonce = function (nonce, expiry_time_in_seconds, callback, endpoint) {
   var now = Date.now();
   // A lifetime that is not a positive number is taken to be the longest
