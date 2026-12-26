@@ -171,8 +171,21 @@ describe('Two identifiers at one OpenID 1.1 endpoint', () => {
   test('Association of another provider cannot sign for an identifier', async () => {
     const other = { endpoint: 'http://other.example/server', version: version, claimedIdentifier: 'http://other.example/mallory', discovery: 2 };
     await save(done => openid.saveAssociation(other, 'sha256', 'other-handle', sharedSecret, 3600, done));
-    expect(rejected(await verify(assertionFor(alice, 'other-handle'))))
-      .toBe('Association handle does not match the discovered provider');
+    // The default store does not find it for the provider of alice
+    expect(rejected(await verify(assertionFor(alice, 'other-handle')))).toBe('Invalid association handle');
+  });
+
+  test('Association of another provider cannot sign for an identifier with a store that is keyed by handle only', async () => {
+    const other = { endpoint: 'http://other.example/server', version: version, claimedIdentifier: 'http://other.example/mallory', discovery: 2 };
+    const original = openid.loadAssociation;
+    openid.loadAssociation = (handle, callback) => callback(null, { provider: other, type: 'sha256', secret: sharedSecret });
+    try {
+      expect(rejected(await verify(assertionFor(alice, 'custom-handle'))))
+        .toBe('Association handle does not match the discovered provider');
+    }
+    finally {
+      openid.loadAssociation = original;
+    }
   });
 
   test('Information stored under an identifier that is about another identifier is not used', async () => {

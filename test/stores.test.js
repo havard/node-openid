@@ -159,20 +159,48 @@ test('Signed value with a line break is rejected', async () => {
   expect(error.message).toBe('Signature does not cover all fields that are required to be signed');
 });
 
-test('Default nonce store refuses a nonce when it is full, and accepts again when nonces have expired', async () => {
-  const save = (nonce, expiry) => new Promise(resolve => openid.saveNonce(nonce, expiry, (error, saved) => resolve({ error, saved })));
-  for (let i = 0; i < 100000; i++) {
-    await save('filler ' + i, 300);
+test('Default nonce store gives each provider a share, refuses a nonce when there is no room, and accepts again when nonces have expired', async () => {
+  const save = (nonce, expiry, endpoint) => new Promise(resolve => openid.saveNonce(nonce, expiry, (error, saved) => resolve({ error, saved }), endpoint));
+  // One provider can fill its share and no more
+  for (let i = 0; i < 10000; i++) {
+    await save('hostile ' + i, 300, 'http://hostile.example/op');
   }
-  expect((await save('one too many', 300)).error.message).toBe('Nonce store is full');
-  expect((await save('filler 5', 300)).saved).toBe(false);
+  expect((await save('hostile one too many', 300, 'http://hostile.example/op')).error.message).toBe('Nonce store is full');
+  // which leaves room for the others, also for callers that name no provider
+  expect((await save('other 1', 300, 'http://other.example/op')).saved).toBe(true);
+  expect((await save('unnamed 1', 300)).saved).toBe(true);
+  // A replay is still a replay, whoever it is said to be from
+  expect((await save('hostile 5', 300, 'http://other.example/op')).saved).toBe(false);
+
+  // Many providers together can fill the store
+  for (let p = 0; p < 9; p++) {
+    for (let i = 0; i < 10000; i++) {
+      await save('p' + p + ' ' + i, 300, 'http://p' + p + '.example/op');
+    }
+  }
+  expect((await save('other 2', 300, 'http://other.example/op')).error.message).toBe('Nonce store is full');
 
   const now = Date.now;
   Date.now = () => now() + 301 * 1000;
   try {
-    expect((await save('after expiry', 300)).saved).toBe(true);
+    expect((await save('after expiry', 300, 'http://other.example/op')).saved).toBe(true);
+    // The share of the provider is free again as well
+    expect((await save('hostile again', 300, 'http://hostile.example/op')).saved).toBe(true);
   }
   finally {
     Date.now = now;
   }
+});
+
+test('Nonce store is told which provider the assertion is from, for OpenID 2.0 and 1.x', async () => {
+  const original = openid.saveNonce;
+  const seen = [];
+  openid.saveNonce = (nonce, expiry, callback, from) => { seen.push(from); callback(null, true); };
+  try {
+    expect((await verify(assertion(newNonce()))).result.authenticated).toBe(true);
+  }
+  finally {
+    openid.saveNonce = original;
+  }
+  expect(seen).toEqual([endpoint]);
 });

@@ -111,17 +111,17 @@ To provide a way to save/load association state, you need to mix-in two function
 the `openid` module:
 
  - `saveAssociation(provider, type, handle, secret, expiry_time_in_seconds, callback)` is called when a new association is established during authentication. The callback should be called with any error as its first argument (or `null` if no error occured).
- - `loadAssociation(handle, callback)` is used to retrieve the association identified by `handle`. It is called when verification happens, and also during authentication, to check that a handle from a provider is not already in use for another provider. Call `callback(null, association)` with an object with the keys `provider`, `type`, `secret` if there is an association with the handle, `callback(null, null)` if there is none, and `callback(error)` if loading failed.
+ - `loadAssociation(handle, callback, provider)` is used to retrieve the association identified by `handle`. It is called when verification happens, and also during authentication, to check that a handle from a provider is not already in use for another provider. Providers choose their own handles, so two providers can use the same one. `provider` is the provider that the association must be with: a store that keeps associations by `handle` and `provider.endpoint` together, as the default store does, lets no provider block the handles of another. A store that goes by `handle` alone can ignore the argument; an association with another provider is then refused. Call `callback(null, association)` with an object with the keys `provider`, `type`, `secret` if there is an association with the handle, `callback(null, null)` if there is none, and `callback(error)` if loading failed.
 
 The `openid` module includes default implementations for these functions, which keep the 1000 most recent associations in memory, each for at most 30 days.
 
-If you replace these, you can also replace `removeAssociation(handle)`, which is called to remove an association and returns `true` when it succeeds. The default store forgets an association when it expires; your own implementation needs to handle expiry itself, using `expiry_time_in_seconds`. The association must be stored with its `provider`: verification refuses an association that was not made with the provider that is discovered for the identifier.
+If you replace these, you can also replace `removeAssociation(handle, provider)`, which is called to remove an association and returns `true` when it succeeds. The default store forgets an association when it expires; your own implementation needs to handle expiry itself, using `expiry_time_in_seconds`. The association must be stored with its `provider`: verification refuses an association that was not made with the provider that is discovered for the identifier.
 
 ## Storing nonces
 
 Each assertion carries a nonce, which is saved when the assertion is verified so that the same assertion cannot be used a second time. For OpenID 2.0 the nonce is the provider's; for OpenID 1.x it is one that the library adds to the return URL. To store nonces somewhere else than in-memory, mix-in this function in the `openid` module:
 
- - `saveNonce(nonce, expiry_time_in_seconds, callback)` is called once an assertion has passed all other checks. The `nonce` argument is a key made from the nonce and where it came from; store it as it is. If the nonce has not been saved before, save it and call `callback(null, true)`. If it has been saved before, the assertion is replayed: call `callback(null, false)`. If saving fails, call `callback(error)`; the assertion is then rejected. The nonce can be forgotten after `expiry_time_in_seconds`. Checking and saving should be one atomic operation in your store.
+ - `saveNonce(nonce, expiry_time_in_seconds, callback, endpoint)` is called once an assertion has passed all other checks. The `nonce` argument is a key made from the nonce and where it came from; store it as it is. If the nonce has not been saved before, save it and call `callback(null, true)`. If it has been saved before, the assertion is replayed: call `callback(null, false)`. If saving fails, call `callback(error)`; the assertion is then rejected. The nonce can be forgotten after `expiry_time_in_seconds`. Checking and saving should be one atomic operation in your store. `endpoint` is the endpoint of the provider that the assertion is from. Whoever runs a provider can make it sign any number of assertions, each with a new nonce, so a store with a size limit should limit each endpoint separately. The default store keeps at most 100,000 nonces, and at most 10,000 per endpoint, and rejects assertions when there is no room. Several providers together can still fill it: if that matters to you, use a store of your own and limit the rate of requests to the URL that verifies assertions.
 
 ## Running more than one process
 
@@ -179,6 +179,10 @@ Versions 2.0.20 to 2.0.24 fixed a number of ways to sign in as someone else, and
  - An OpenID 1.x login that was started with 2.0.23 or earlier cannot be completed with 2.0.24, and the other way around. Upgrade all instances together.
  - Custom stores: discovered information is saved under the claimed identifier only, `loadAssociation` is also called during authentication, and `saveNonce` is also called for OpenID 1.x.
  - Proxy settings: see above.
+
+## Errors from authentication
+
+When none of the providers of an identifier can be used, the error from `authenticate` has a `providerErrors` list with the `endpoint` of each provider that was tried and a `message` that says why it could not be used. A common reason is a provider that does not support associations, which calls for stateless mode. The messages can contain text from the provider: do not show them to users as HTML.
 
 ## License
 

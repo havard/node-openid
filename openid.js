@@ -36,7 +36,8 @@ var Buffer = require('buffer').Buffer,
 // Without a prototype, so that keys such as "constructor" are not found
 var _associations = new Map();
 var _discoveries = new Map();
-var _nonces = new Map();
+var _nonces = new Map(); // key -> { expires, provider }
+var _nonceCounts = new Map(); // provider endpoint -> number of nonces
 
 var OPENID_2_NS = 'http://specs.openid.net/auth/2.0';
 var OPENID_1_NS = ['http://openid.net/signon/1.1', 'http://openid.net/signon/1.0'];
@@ -53,6 +54,8 @@ var ASSOCIATION_STORE_SIZE = 10000;
 var MAX_ASSOCIATION_LIFETIME = 30 * 24 * 60 * 60; // seconds
 // How many nonces the default store keeps. Each is kept for minutes.
 var NONCE_STORE_SIZE = 100000;
+// How many of those can be from one provider
+var NONCE_STORE_SIZE_PER_PROVIDER = 10000;
 var _noncesPruned = 0;
 
 var AX_MAX_VALUES_COUNT = 1000;
@@ -158,11 +161,35 @@ var _xor = function (a, b) {
 
 // The default association store keeps a bounded number of associations, the
 // most recently saved ones, each until it expires
+// The default store keeps an association under its handle and the endpoint
+// of its provider. Providers choose their own handles, so two providers can
+// use the same one, and neither must be able to take the place of the other.
+// A handle has no spaces, so the key cannot be read in two ways.
+var _associationKey = function (handle, provider) {
+  return handle + ' ' + (provider ? provider.endpoint : '');
+}
+
+// Without a provider: the key of the first association with the handle
+var _findAssociationKey = function (handle, provider) {
+  if (provider) {
+    return _associationKey(handle, provider);
+  }
+  var prefix = handle + ' ';
+  var found;
+  _associations.forEach(function (entry, key) {
+    if (found === undefined && key.indexOf(prefix) === 0) {
+      found = key;
+    }
+  });
+  return found;
+}
+
 openid.saveAssociation = function (provider, type, handle, secret, expiry_time_in_seconds, callback) {
   var lifetime = Number(expiry_time_in_seconds);
-  _associations.delete(handle);
+  var key = _associationKey(handle, provider);
+  _associations.delete(key);
   if (lifetime > 0) {
-    _associations.set(handle, {
+    _associations.set(key, {
       association: { provider: provider, type: type, secret: secret },
       expires: Date.now() + Math.min(lifetime, MAX_ASSOCIATION_LIFETIME) * 1000
     });
@@ -174,18 +201,24 @@ openid.saveAssociation = function (provider, type, handle, secret, expiry_time_i
 }
 
 // Calls back with the association, or with null if there is none with the
-// handle. Custom implementations may report error as first argument.
-openid.loadAssociation = function (handle, callback) {
-  var entry = _associations.get(handle);
+// handle. Custom implementations may report error as first argument. The
+// provider that the association must be with is given when it is known, so
+// that a store can keep associations of different providers apart.
+openid.loadAssociation = function (handle, callback, provider) {
+  var key = _findAssociationKey(handle, provider);
+  var entry = key === undefined ? null : _associations.get(key);
   if (entry && entry.expires <= Date.now()) {
-    _associations.delete(handle);
+    _associations.delete(key);
     entry = null;
   }
   callback(null, entry ? entry.association : null);
 }
 
-openid.removeAssociation = function (handle) {
-  _associations.delete(handle);
+openid.removeAssociation = function (handle, provider) {
+  var key = _findAssociationKey(handle, provider);
+  if (key !== undefined) {
+    _associations.delete(key);
+  }
   return true;
 }
 
@@ -217,31 +250,57 @@ openid.loadDiscoveredInformation = function (key, callback) {
 // Saves a nonce so that the assertion it came with cannot be used again.
 // Calls back with (error, saved), where saved is false if the nonce was
 // already saved, which means that the assertion is replayed. The nonce does
-// not need to be kept for longer than expiry_time_in_seconds.
-openid.saveNonce = function (nonce, expiry_time_in_seconds, callback) {
+// not need to be kept for longer than expiry_time_in_seconds. The endpoint of
+// the provider that the assertion is from is given when it is known.
+//
+// The default store is bounded, and a nonce that cannot be remembered cannot
+// be accepted: forgetting others to make room would let those be used again.
+// Whoever runs a provider can make it sign any number of assertions, so each
+// provider only gets a share of the store. A provider that fills its share
+// stops its own users from signing in, and not those of other providers.
+openid.saveNonce = function (nonce, expiry_time_in_seconds, callback, endpoint) {
   var now = Date.now();
-  // Expired nonces are removed once a minute, or once a second when the
-  // store is full
-  if (now - _noncesPruned > (_nonces.size >= NONCE_STORE_SIZE ? 1000 : 60000)) {
+  var provider = typeof endpoint === 'string' ? endpoint : '';
+  var isFull = function () {
+    return _nonces.size >= NONCE_STORE_SIZE || (_nonceCounts.get(provider) || 0) >= NONCE_STORE_SIZE_PER_PROVIDER;
+  };
+
+  // Expired nonces are removed once a minute, or once a second when there is
+  // no room
+  if (now - _noncesPruned > (isFull() ? 1000 : 60000)) {
     _noncesPruned = now;
-    _nonces.forEach(function (expires, key) {
-      if (expires <= now) {
-        _nonces.delete(key);
+    _nonces.forEach(function (entry, key) {
+      if (entry.expires <= now) {
+        _removeNonce(key, entry);
       }
     });
   }
 
-  if (_nonces.get(nonce) > now) {
+  var existing = _nonces.get(nonce);
+  if (existing && existing.expires > now) {
     return callback(null, false);
   }
-  // A nonce that cannot be remembered cannot be accepted: forgetting others
-  // to make room would let those be used again
-  if (_nonces.size >= NONCE_STORE_SIZE) {
+  if (existing) {
+    _removeNonce(nonce, existing);
+  }
+  if (isFull()) {
     return callback({ message: 'Nonce store is full' });
   }
 
-  _nonces.set(nonce, now + expiry_time_in_seconds * 1000);
+  _nonces.set(nonce, { expires: now + expiry_time_in_seconds * 1000, provider: provider });
+  _nonceCounts.set(provider, (_nonceCounts.get(provider) || 0) + 1);
   return callback(null, true);
+}
+
+var _removeNonce = function (key, entry) {
+  _nonces.delete(key);
+  var count = _nonceCounts.get(entry.provider) - 1;
+  if (count > 0) {
+    _nonceCounts.set(entry.provider, count);
+  }
+  else {
+    _nonceCounts.delete(entry.provider);
+  }
 }
 
 // Parses an absolute http(s) URL. Returns null for anything else.
@@ -756,7 +815,9 @@ openid.associate = function (provider, callback, strict, algorithm, keyExchange)
     // A provider chooses its own handles, so it could choose one that is in
     // use for another provider. Such an association is not saved.
     openid.loadAssociation(data.assoc_handle, function (error, existing) {
-      // A store may report an association that it does not have as an error
+      // A store may report an association that it does not have as an error.
+      // The default store keeps the associations of different providers
+      // apart; a store that does not must not let one replace another.
       if (!error && existing && (!existing.provider || existing.provider.endpoint !== provider.endpoint)) {
         return callback({ message: 'Association handle from OpenID provider is already in use' }, null);
       }
@@ -768,7 +829,7 @@ openid.associate = function (provider, callback, strict, algorithm, keyExchange)
           }
           callback(null, data);
         });
-    });
+    }, provider);
   });
 }
 
@@ -828,6 +889,8 @@ openid.authenticate = function (identifier, returnUrl, realm, immediate, statele
 
     var providerIndex = -1;
     var keyExchange = {};
+    // Why each provider that was tried could not be used
+    var providerErrors = [];
 
     (function chooseProvider(error, authUrl) {
       if (!error && authUrl) {
@@ -849,8 +912,15 @@ openid.authenticate = function (identifier, returnUrl, realm, immediate, statele
           error = { message: 'OpenID 1.0/1.1 provider cannot be used without a claimed identifier' };
         }
       }
+      if (providerIndex >= 0) {
+        // The reason can be text from the provider: it is not to be trusted
+        providerErrors.push({
+          endpoint: providers[providerIndex].endpoint,
+          message: String(error && error.message || 'Unknown error').substring(0, 200)
+        });
+      }
       if (++providerIndex >= providers.length) {
-        return callback({ message: 'No usable providers found for the given identifier' }, null);
+        return callback({ message: 'No usable providers found for the given identifier', providerErrors: providerErrors }, null);
       }
 
       var currentProvider = providers[providerIndex];
@@ -1128,7 +1198,7 @@ var _verifyAssertionData = function (params, callback, stateless, extensions, st
 
     // The nonce is only saved once the assertion is known to be genuine, so
     // that unauthenticated requests cannot fill the nonce store
-    _saveNonce(params, function (error, saved) {
+    _saveNonce(params, _verifiedBy.get(result), function (error, saved) {
       if (error || !saved) {
         return callback({ message: 'Invalid or replayed nonce' });
       }
@@ -1206,12 +1276,12 @@ var _checkNonce = function (params) {
   return _getNonce(params).valid;
 }
 
-var _saveNonce = function (params, callback) {
+var _saveNonce = function (params, endpoint, callback) {
   var nonce = _getNonce(params);
   if (!nonce.valid) {
     return callback(null, false);
   }
-  openid.saveNonce(nonce.key, nonce.expiry, callback);
+  openid.saveNonce(nonce.key, nonce.expiry, callback, endpoint);
 }
 
 var _verifyDiscoveredInformation = function (params, stateless, extensions, strict, callback) {
@@ -1251,6 +1321,9 @@ var _verifyDiscoveredInformation = function (params, stateless, extensions, stri
     discover();
   });
 }
+
+// The endpoint of the provider that vouched for a result of verification
+var _verifiedBy = new WeakMap();
 
 var _verifyAssertionAgainstProviders = function (providers, claimedIdentifier, params, stateless, extensions, callback, noMatch) {
   for (var i = 0; i < providers.length; ++i) {
@@ -1321,6 +1394,9 @@ var _verifyAssertionAgainstProviders = function (providers, claimedIdentifier, p
         }
       }
 
+      if (result && result.authenticated) {
+        _verifiedBy.set(result, provider.endpoint);
+      }
       return callback(null, result);
     });
   }
@@ -1453,16 +1529,16 @@ var _checkSignatureUsingAssociation = function (params, provider, callback) {
     else {
       callback({ message: 'Invalid signature' }, { authenticated: false });
     }
-  });
+  }, provider);
 }
 
 // Removes an association that its provider has declared invalid
 var _invalidateAssociation = function (handle, provider) {
   openid.loadAssociation(handle, function (error, association) {
     if (!error && association && association.provider && association.provider.endpoint === provider.endpoint) {
-      openid.removeAssociation(handle);
+      openid.removeAssociation(handle, provider);
     }
-  });
+  }, provider);
 }
 
 var _checkSignatureUsingProvider = function (params, provider, callback) {
