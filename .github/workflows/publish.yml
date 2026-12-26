@@ -22,10 +22,13 @@ jobs:
         run: test "v$(node -p "require('./package.json').version")" = "$GITHUB_REF_NAME"
       - run: npm test
 
-  # Runs nothing from the repository: it only packs and publishes the files
+  # Runs nothing from the repository: it only packs and publishes the files.
+  # The npm environment requires a reviewer to approve the run in GitHub
+  # before this job starts, and only accepts version tags.
   publish:
     needs: test
     runs-on: ubuntu-latest
+    environment: npm
     permissions:
       contents: read
       id-token: write
