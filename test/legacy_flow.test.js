@@ -154,6 +154,34 @@ test('Association that the provider declares invalid is removed, but only its ow
   expect(await load('own-handle')).toBeFalsy();
 });
 
+test('Association that the provider declares invalid is removed, and not that of another provider with the same handle', async () => {
+  const own = { endpoint: base + '/server', version: 'http://openid.net/signon/1.1' };
+  const other = { endpoint: 'http://other.example/server', version: 'http://openid.net/signon/1.1' };
+  const save = (provider) => new Promise(resolve => openid.saveAssociation(provider, 'sha256', 'shared-handle', 'c2VjcmV0', 3600, resolve));
+  const load = (provider) => new Promise(resolve => openid.loadAssociation('shared-handle', (error, association) => resolve(association), provider));
+  await save(other);
+  await save(own);
+
+  invalidate = 'shared-handle';
+  await verify(respond(await authenticate(base + '/alice')));
+  expect(await load(own)).toBeNull();
+  expect((await load(other)).provider.endpoint).toBe('http://other.example/server');
+  openid.removeAssociation('shared-handle', other);
+});
+
+test('Nonce store is told which provider an OpenID 1.x assertion is from, in stateless mode', async () => {
+  const original = openid.saveNonce;
+  const seen = [];
+  openid.saveNonce = (nonce, expiry, callback, from) => { seen.push(from); callback(null, true); };
+  try {
+    expect((await verify(respond(await authenticate(base + '/alice')))).result.authenticated).toBe(true);
+  }
+  finally {
+    openid.saveNonce = original;
+  }
+  expect(seen).toEqual([base + '/server']);
+});
+
 test('Response with invalidate_handle is verified with the provider even when associations are used', async () => {
   const response = respond(await authenticate(base + '/alice'), { 'openid.invalidate_handle': 'old-handle' });
   const { result } = await new Promise(resolve => openid.verifyAssertion(

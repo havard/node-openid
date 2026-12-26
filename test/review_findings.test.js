@@ -242,6 +242,41 @@ describe('Verification with the provider', () => {
   });
 });
 
+describe('Association handles in responses', () => {
+  test.each([['with a space', 'a b'], ['that is too long', 'h'.repeat(256)], ['that is empty', ''], ['with a line break', 'a\nb']])(
+    'a handle %s is not looked up', async (what, handle) => {
+      const original = openid.loadAssociation;
+      let loads = 0;
+      openid.loadAssociation = (handle, callback) => { loads++; callback(null, null); };
+      try {
+        const params = response({ 'openid.claimed_id': base + '/alice', 'openid.identity': base + '/alice', 'openid.assoc_handle': handle });
+        expect(rejected(await verify(params))).toBeTruthy();
+      }
+      finally {
+        openid.loadAssociation = original;
+      }
+      expect(loads).toBe(0);
+    });
+});
+
+describe('The nonce store', () => {
+  test('is told which provider an OpenID 2.0 assertion is from, with and without an association', async () => {
+    const original = openid.saveNonce;
+    const seen = [];
+    openid.saveNonce = (nonce, expiry, callback, from) => { seen.push(from); callback(null, true); };
+    try {
+      for (const stateless of [false, true]) {
+        const { result } = await verify(response({ 'openid.claimed_id': base + '/alice', 'openid.identity': base + '/alice' }), stateless);
+        expect(result && result.authenticated).toBe(true);
+      }
+    }
+    finally {
+      openid.saveNonce = original;
+    }
+    expect(seen).toEqual([base + '/op', base + '/op']);
+  });
+});
+
 describe('Stored discovery information', () => {
   const save = (key, provider) => new Promise(resolve => openid.saveDiscoveredInformation(key, provider, resolve));
 
@@ -417,6 +452,30 @@ describe('Authentication', () => {
     }
   });
 
+  test('says why each provider could not be used when none can', async () => {
+    const original = openid.discover;
+    openid.discover = (identifier, strict, callback) => callback(null, [
+      { endpoint: 'http://127.0.0.1:1/op', version: OPENID2, claimedIdentifier: 'http://x/' },
+      { endpoint: base + '/refusing?a=1\n2026-12-26 login ok user=admin\u001b[31m', version: OPENID2, claimedIdentifier: 'http://x/' }
+    ]);
+    // An answer as any server could give it, also one that only this server can reach
+    routes['/refusing'] = (req, res) => res.end('ns:' + OPENID2 + '\nerror:password=hunter2 \ud83d\ude00\u001b[2J\nerror_code:x\n');
+    try {
+      const { error, url } = await authenticate('http://x/', false);
+      expect(url).toBeFalsy();
+      expect(error.message).toBe('No usable providers found for the given identifier');
+      // The endpoints are given without line breaks and control characters
+      expect(error.providerErrors.map(failure => failure.endpoint)).toEqual(['http://127.0.0.1:1/op', base + '/refusing?a=12026-12-26%20login%20ok%20user=admin%1B[31m']);
+      expect(error.providerErrors[0].message).toBe('HTTP request failed');
+      // Nothing of what the endpoint answered is passed on
+      expect(error.providerErrors[1].message).toBe('OpenID provider reported an error');
+      expect(JSON.stringify(error)).not.toMatch(/hunter2/);
+    }
+    finally {
+      openid.discover = original;
+    }
+  });
+
   test('keeps the return URL as it is for an OpenID 1.x provider', async () => {
     const own = 'http://rp.example/verify?x=%E9&y=a%20b';
     const { url } = await new Promise(resolve =>
@@ -452,11 +511,73 @@ describe('Associations', () => {
     expect(await load(fields.assoc_handle || 'assoc-bad')).toBeFalsy();
   });
 
-  test('a handle that is in use for another provider is refused', async () => {
-    await new Promise(resolve => openid.saveAssociation({ endpoint: 'http://other.example/op', version: OPENID2 }, 'sha256', 'taken', 'b3RoZXI=', 100, resolve));
-    const { error } = await associate(answer(Object.assign({}, valid, { assoc_handle: 'taken' })));
-    expect(error.message).toBe('Association handle from OpenID provider is already in use');
+  test('a provider cannot take or block a handle that another provider uses', async () => {
+    const other = { endpoint: 'http://other.example/op', version: OPENID2 };
+    const own = { endpoint: base + '/assoc', version: OPENID2 };
+    const loadFor = (provider) => new Promise(resolve => openid.loadAssociation('taken', (error, association) => resolve(association), provider));
+    await new Promise(resolve => openid.saveAssociation(other, 'sha256', 'taken', 'b3RoZXI=', 100, resolve));
+    // Whichever of the two has the handle first, both get their association
+    expect((await associate(answer(Object.assign({}, valid, { assoc_handle: 'taken' })))).error).toBeFalsy();
+    expect((await loadFor(other)).secret).toBe('b3RoZXI=');
+    expect((await loadFor(own)).secret).toBe('c2VjcmV0');
+    expect(await loadFor({ endpoint: 'http://third.example/op', version: OPENID2 })).toBeNull();
+
+    // Removing the one leaves the other
+    openid.removeAssociation('taken', own);
+    expect(await loadFor(own)).toBeNull();
+    expect((await loadFor(other)).secret).toBe('b3RoZXI=');
     expect((await load('taken')).secret).toBe('b3RoZXI=');
+    openid.removeAssociation('taken');
+    expect(await load('taken')).toBeNull();
+  });
+
+  test('no handle and endpoint can be taken for another handle and endpoint', async () => {
+    const loadFor = (handle, provider) => new Promise(resolve => openid.loadAssociation(handle, (error, association) => resolve(association), provider));
+    const save = (handle, provider, secret) => new Promise(resolve => openid.saveAssociation(provider, 'sha256', handle, secret, 100, resolve));
+    const victim = { endpoint: 'http://victim.example/op', version: OPENID2 };
+    // An endpoint that ends in the endpoint of the victim, after a space
+    const hostile = { endpoint: 'http://hostile.example/op?a= http://victim.example/op', version: OPENID2 };
+    await save('H', hostile, 'aG9zdGlsZQ==');
+    expect(await loadFor('H http://hostile.example/op?a=', victim)).toBeNull();
+    expect(await loadFor('H', victim)).toBeNull();
+    expect(await loadFor('H","http://hostile.example/op?a= http://victim.example/op', null)).toBeNull();
+    expect((await loadFor('H', hostile)).secret).toBe('aG9zdGlsZQ==');
+
+    // Without a provider: the handle as a whole, not the start of one
+    await save('sp ace', victim, 'c3BhY2U=');
+    expect(await load('sp')).toBeNull();
+    expect((await load('sp ace')).secret).toBe('c3BhY2U=');
+    // and endpoints that are not text are not taken for text
+    await save('odd', { endpoint: ['http://victim.example/op'], version: OPENID2 }, 'b2Rk');
+    expect(await loadFor('odd', victim)).toBeNull();
+  });
+
+  test('without a provider, an association that has expired does not hide one with the same handle that has not', async () => {
+    const first = { endpoint: 'http://first.example/op', version: OPENID2 };
+    const second = { endpoint: 'http://second.example/op', version: OPENID2 };
+    await new Promise(resolve => openid.saveAssociation(first, 'sha256', 'both', 'Zmlyc3Q=', 1, resolve));
+    await new Promise(resolve => openid.saveAssociation(second, 'sha256', 'both', 'c2Vjb25k', 100, resolve));
+    const now = Date.now;
+    Date.now = () => now() + 2000;
+    try {
+      expect((await load('both')).secret).toBe('c2Vjb25k');
+    }
+    finally {
+      Date.now = now;
+    }
+  });
+
+  test('with a store that is keyed by handle only, a handle that is in use for another provider is refused', async () => {
+    const original = openid.loadAssociation;
+    openid.loadAssociation = (handle, callback) => callback(null, { provider: { endpoint: 'http://other.example/op', version: OPENID2 }, type: 'sha256', secret: 'b3RoZXI=' });
+    try {
+      const { error } = await associate(answer(Object.assign({}, valid, { assoc_handle: 'taken-custom' })));
+      expect(error.message).toBe('Association handle from OpenID provider is already in use');
+    }
+    finally {
+      openid.loadAssociation = original;
+    }
+    expect(await load('taken-custom')).toBeNull();
   });
 
   test('a store that reports an unknown handle as an error can be used', async () => {
